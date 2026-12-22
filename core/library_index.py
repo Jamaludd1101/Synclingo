@@ -1,0 +1,497 @@
+"""
+In-memory library index untuk SyncLingo:
+- Menyimpan seluruh hasil pemindaian folder (185+ file) di RAM agar pencarian &
+  perpindahan chip filter berjalan instan tanpa membaca ulang file dari disk.
+- Mengintegrasikan core/model_selector.py (tag MusicBrainz, genre, kata kunci modifikasi,
+  kepadatan kar/dtk, dan keberadaan lirik tertanam).
+- Mendeteksi skor kualitas & potensi halusinasi (pengulangan kata/suku kata > 4x beruntun).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from typing import Dict, List, Optional, Tuple
+
+from .backup_manager import decode_text_bytes
+from .model_selector import MODEL_SMALL, MODEL_TURBO, extract_media_metadata_fallback, select_whisper_model
+
+import json
+
+CACHE_DIR = os.path.join(os.path.expanduser("~"), ".config", "synclingo")
+LIBRARY_CACHE_PATH = os.path.join(CACHE_DIR, "library_cache.json")
+
+
+def load_library_cache() -> Dict[str, Dict[str, object]]:
+    """Memuat cache metadata & keputusan model agar pemindaian ulang jauh lebih cepat."""
+    try:
+        with open(LIBRARY_CACHE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}
+
+
+def save_library_cache(cache: Dict[str, Dict[str, object]]) -> None:
+    """Menyimpan cache metadata secara atomik ke ~/.config/synclingo/library_cache.json."""
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        tmp = LIBRARY_CACHE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+        os.replace(tmp, LIBRARY_CACHE_PATH)
+    except OSError:
+        pass
+
+
+def get_file_signature(file_path: str) -> Tuple[int, int]:
+    """Mengembalikan (mtime_ns, size) untuk invalidasi cache instan."""
+    try:
+        st = os.stat(file_path)
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (0, 0)
+
+WORD_TS_STRIP = re.compile(r"<\d{2}:\d{2}\.\d{2,3}>\s*")
+LINE_TS_STRIP = re.compile(r"^(?:\[\d{2}:\d{2}\.\d{2,3}\])+\s*")
+TOKEN_PATTERN = re.compile(r"[a-zA-ZÀ-ÿ0-9']+")
+
+STATUS_READY_SHORT = "Siap Generate"
+
+
+_WORD_TS_PARSE = re.compile(r"<(\d{1,2}):(\d{2}(?:\.\d{1,3})?)>")
+
+
+def _parse_word_tokens_with_ts(text: str) -> List[Tuple[str, Optional[float]]]:
+    """Mengekstrak token kata beserta timestamp (detik) dari tag <mm:ss.xx> jika tersedia."""
+    raw = LINE_TS_STRIP.sub("", text).replace("\u200b", " ").strip()
+    if not raw:
+        return []
+    parts = _WORD_TS_PARSE.split(raw)
+    # parts: [prefix_text, mm, ss, seg_text, mm, ss, seg_text, ...]
+    items: List[Tuple[str, Optional[float]]] = []
+    current_ts: Optional[float] = None
+    first_chunk = parts[0]
+    for tok in TOKEN_PATTERN.findall(first_chunk.replace("-", " ")):
+        items.append((tok.lower(), None))
+    i = 1
+    while i + 2 < len(parts):
+        try:
+            current_ts = int(parts[i]) * 60.0 + float(parts[i + 1])
+        except ValueError:
+            current_ts = None
+        seg_text = parts[i + 2]
+        for tok in TOKEN_PATTERN.findall(seg_text.replace("-", " ")):
+            items.append((tok.lower(), current_ts))
+        i += 3
+    return items
+
+
+def is_hallucinated_line(
+    text: str,
+    max_consecutive_repeats: int = 4,
+    max_repeat_gap_sec: float = 1.5,
+) -> Tuple[bool, str]:
+    """
+    Mendeteksi baris hasil halusinasi Whisper berupa pengulangan kata atau suku kata
+    identik lebih dari `max_consecutive_repeats` kali berturut-turut.
+    Jika timestamp per-kata (<mm:ss.xx>) tersedia, pengulangan berjarak wajar
+    (chorus, rata-rata jeda > `max_repeat_gap_sec`) TIDAK dianggap halusinasi.
+    """
+    tok_ts = _parse_word_tokens_with_ts(text)
+    if len(tok_ts) <= max_consecutive_repeats:
+        return False, ""
+
+    run_word = tok_ts[0][0]
+    run_ts: List[Optional[float]] = [tok_ts[0][1]]
+    for tok, ts in tok_ts[1:]:
+        if tok == run_word:
+            run_ts.append(ts)
+            if len(run_ts) > max_consecutive_repeats:
+                valid_ts = [t for t in run_ts if t is not None]
+                if len(valid_ts) >= 2:
+                    span = valid_ts[-1] - valid_ts[0]
+                    avg_gap = span / max(1, len(valid_ts) - 1)
+                    if avg_gap > max_repeat_gap_sec:
+                        # Chorus / chant berjarak wajar, bukan loop halusinasi
+                        continue
+                return True, f"Pengulangan kata '{run_word}' {len(run_ts)}x beruntun"
+        else:
+            run_word = tok
+            run_ts = [ts]
+    return False, ""
+
+
+def detect_file_hallucination(file_path: str, max_scan_lines: int = 120) -> Tuple[bool, str]:
+    """Memeriksa apakah file .lrc/.srt/.ass mengandung indikasi halusinasi berulang."""
+    if not file_path or not os.path.isfile(file_path):
+        return False, ""
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext not in (".lrc", ".srt", ".ass"):
+        return False, ""
+
+    try:
+        with open(file_path, "rb") as f:
+            raw = f.read(64 * 1024)
+        lines = decode_text_bytes(raw).splitlines()
+    except OSError:
+        return False, ""
+
+    prev_norm = ""
+    same_line_run = 0
+    flagged_count = 0
+    first_reason = ""
+
+    for line in lines[:max_scan_lines]:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if ext == ".ass":
+            if not stripped.startswith("Dialogue:"):
+                continue
+            parts = stripped.split(",", 9)
+            if len(parts) < 10:
+                continue
+            text = re.sub(r"\{[^}]*\}", "", parts[9]).replace("\\N", " ").strip()
+        elif ext == ".lrc":
+            if not LINE_TS_STRIP.match(stripped):
+                continue
+            raw_lrc_body = LINE_TS_STRIP.sub("", stripped).replace("\u200b", "").strip()
+            text = WORD_TS_STRIP.sub("", raw_lrc_body).strip()
+        else:
+            if "-->" in stripped or stripped.isdigit():
+                continue
+            text = re.sub(r"<[^>]+>", "", stripped).strip()
+
+        if not text:
+            continue
+
+        # 1. Pengulangan kata dalam satu baris > 4x
+        bad, reason = is_hallucinated_line(raw_lrc_body if ext == ".lrc" else text, max_consecutive_repeats=4)
+        if bad:
+            flagged_count += 1
+            if not first_reason:
+                first_reason = reason
+            if flagged_count >= 1:
+                return True, first_reason
+
+        # 2. Pengulangan baris identik >= 4 baris beruntun
+        norm_line = " ".join(TOKEN_PATTERN.findall(text.lower()))
+        if norm_line and norm_line == prev_norm:
+            same_line_run += 1
+            if same_line_run >= 4:
+                return True, f"Baris identik berulang {same_line_run + 1}x"
+        else:
+            prev_norm = norm_line
+            same_line_run = 0
+
+    return False, ""
+
+
+def compute_file_hash(file_path: str, max_bytes: int = 512 * 1024) -> str:
+    """Menghitung hash konten ringkas (SHA-256 16 hex) untuk memverifikasi file tidak berubah."""
+    import hashlib
+    if not file_path or not os.path.isfile(file_path):
+        return ""
+    try:
+        h = hashlib.sha256()
+        with open(file_path, "rb") as f:
+            h.update(f.read(max_bytes))
+        return h.hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+def has_valid_lrc_timestamps(file_path: str) -> bool:
+    """Memastikan file .lrc tidak kosong dan timestamp barisnya tidak mundur secara ekstrem."""
+    if not file_path or not os.path.isfile(file_path):
+        return False
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext != ".lrc":
+        return True
+    try:
+        with open(file_path, "rb") as f:
+            raw = f.read(128 * 1024)
+        lines = decode_text_bytes(raw).splitlines()
+    except OSError:
+        return False
+    ts_re = re.compile(r"^\[(\d{1,2}):(\d{2}(?:\.\d{1,3})?)\]")
+    prev_ts = -1.0
+    found = 0
+    for line in lines:
+        m = ts_re.match(line.strip())
+        if not m:
+            continue
+        cur = int(m.group(1)) * 60.0 + float(m.group(2))
+        if cur < prev_ts - 0.5:
+            return False
+        prev_ts = cur
+        found += 1
+    return found > 0
+
+
+def classify_quality_bucket(item: Dict[str, str]) -> str:
+    """
+    Mengelompokkan baris ke chip filter cepat:
+    - 'ready': belum ada teks (siap generate)
+    - 'check': perlu repair, gagal, atau terdeteksi potensi halusinasi
+    - 'clean': sudah Optimal / GPU Aligned / Generated tanpa masalah
+    """
+    status = item.get("status", "")
+    if status in ("Belum Ada Teks (Siap Generate)", "Siap Generate", "Ready to Generate"):
+        return "ready"
+    if item.get("aligned_verified") == "1" and status in ("GPU Aligned", "Optimal", "Generated", "Di-generate Ulang", "Regenerated"):
+        return "clean"
+    if (
+        status in ("Perlu Repair", "Needs Repair", "Perlu Cek", "Needs Check", "Gagal", "Failed")
+        or item.get("hallucination") == "1"
+    ):
+        return "check"
+    if status in (
+        "Optimal",
+        "GPU Aligned",
+        "Generated",
+        "Generated oleh Whisper",
+        "Di-generate Ulang",
+        "Regenerated",
+        "Instrumental",
+    ):
+        return "clean"
+    return "other"
+
+
+def enrich_item_metadata(item: Dict[str, str], mode: str = "lyrics") -> Dict[str, str]:
+    """
+    Melengkapi entri hasil pemindaian dengan:
+    - status ringkas ('Siap Generate' / 'Perlu Cek' dll.)
+    - keputusan model otomatis dari core/model_selector.py
+    - indikator halusinasi & kategori filter
+    """
+    enriched = dict(item)
+    raw_status = enriched.get("status", "")
+    if raw_status == "Belum Ada Teks (Siap Generate)":
+        enriched["status"] = STATUS_READY_SHORT
+
+    file_path = enriched.get("path", "")
+    media_path = enriched.get("media_path", "") or file_path
+    try:
+        tempo_val = float(enriched.get("tempo_val", "0") or 0.0)
+    except ValueError:
+        tempo_val = 0.0
+    cps = tempo_val if tempo_val > 0 else None
+
+    # Hormati status aligned_verified selama file belum berubah dari luar & timestamp valid
+    is_locked_verified = False
+    if enriched.get("aligned_verified") == "1" and file_path and os.path.isfile(file_path):
+        cur_mtime, _cur_size = get_file_signature(file_path)
+        cur_hash = compute_file_hash(file_path)
+        saved_mtime = str(enriched.get("verified_mtime_ns", ""))
+        saved_hash = str(enriched.get("verified_hash", ""))
+        if (
+            str(cur_mtime) == saved_mtime
+            and saved_hash
+            and cur_hash == saved_hash
+            and has_valid_lrc_timestamps(file_path)
+        ):
+            is_locked_verified = True
+            enriched["hallucination"] = "0"
+            enriched["hallucination_reason"] = ""
+            if enriched["status"] in ("Perlu Cek", "Needs Check", "Perlu Repair", "Needs Repair", "Belum Diproses"):
+                enriched["status"] = "GPU Aligned"
+
+    # Deteksi halusinasi pada file teks eksisting (kecuali sudah terkunci terverifikasi)
+    has_hallucination, hal_reason = (False, "") if is_locked_verified else detect_file_hallucination(file_path)
+    if has_hallucination:
+        enriched["hallucination"] = "1"
+        enriched["hallucination_reason"] = hal_reason
+        if enriched["status"] in ("GPU Aligned", "Optimal", "Belum Diproses", "Generated"):
+            enriched["status"] = "Perlu Cek"
+        existing_reason = enriched.get("repair_reason", "").strip()
+        enriched["repair_reason"] = (
+            f"{existing_reason} | Halusinasi: {hal_reason}" if existing_reason else f"Halusinasi: {hal_reason}"
+        )
+    else:
+        enriched["hallucination"] = "0"
+        enriched["hallucination_reason"] = ""
+
+    # Keputusan model Whisper otomatis via core/model_selector.py
+    selector_mode = "film" if mode == "movie" else "auto"
+    decision = select_whisper_model(media_path, chars_per_sec=cps, mode=selector_mode)
+    enriched["recommended_model"] = decision.model
+    enriched["compute_type"] = decision.compute_type
+    enriched["strict_vad"] = "1" if decision.strict_vad else "0"
+    enriched["model_reason"] = decision.reason
+    enriched["has_embedded_lyrics"] = "1" if decision.has_embedded_lyrics else "0"
+    enriched["musicbrainz_track_id"] = decision.musicbrainz_track_id
+    enriched["genre"] = decision.genre
+    enriched.setdefault("model_override", "")
+
+    fallback_meta = extract_media_metadata_fallback(media_path)
+    enriched["meta_title"] = str(fallback_meta.get("title", ""))
+    enriched["meta_artist"] = str(fallback_meta.get("artist", ""))
+    enriched["meta_language"] = str(fallback_meta.get("language", ""))
+    enriched["has_musicbrainz"] = "1" if fallback_meta.get("has_musicbrainz") else "0"
+
+    if decision.has_embedded_lyrics and enriched["status"] == STATUS_READY_SHORT:
+        base_ms = enriched.get("media_status", "")
+        if "lirik tertanam" not in base_ms.lower():
+            enriched["media_status"] = f"{base_ms} • lirik tertanam"
+
+    enriched["quality_bucket"] = classify_quality_bucket(enriched)
+    return enriched
+
+
+class LibraryIndex:
+    """Cache in-memory untuk hasil pemindaian folder agar pencarian & filter instan."""
+
+    def __init__(self):
+        self._items: List[Dict[str, str]] = []
+        self._model_overrides: Dict[str, str] = {}
+
+    def set_items(self, items: List[Dict[str, str]]) -> None:
+        """Memperbarui index in-memory sambil mempertahankan override model manual."""
+        self._items = []
+        for it in items:
+            row = dict(it)
+            key = os.path.abspath(row.get("path", ""))
+            if key in self._model_overrides:
+                row["model_override"] = self._model_overrides[key]
+            row["quality_bucket"] = classify_quality_bucket(row)
+            self._items.append(row)
+
+    @property
+    def all_items(self) -> List[Dict[str, str]]:
+        return self._items
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def get_counts(self) -> Dict[str, int]:
+        counts = {"all": len(self._items), "ready": 0, "check": 0, "clean": 0}
+        for it in self._items:
+            bucket = classify_quality_bucket(it)
+            if bucket in counts:
+                counts[bucket] += 1
+        return counts
+
+    def get_average_tempo(self) -> Optional[float]:
+        tempos = []
+        for it in self._items:
+            try:
+                val = float(it.get("tempo_val", "0") or 0.0)
+                if val > 0:
+                    tempos.append(val)
+            except ValueError:
+                continue
+        if not tempos:
+            return None
+        return sum(tempos) / len(tempos)
+
+    def filter_items(self, chip: str = "all", query: str = "") -> List[Dict[str, str]]:
+        """Menyaring index dari memori (0 disk I/O)."""
+        q = query.strip().lower()
+        results: List[Dict[str, str]] = []
+        for it in self._items:
+            if chip != "all" and classify_quality_bucket(it) != chip:
+                continue
+            if q:
+                haystack = " ".join(
+                    (
+                        it.get("filename", ""),
+                        it.get("path", ""),
+                        it.get("media_status", ""),
+                        it.get("genre", ""),
+                        it.get("model_reason", ""),
+                        it.get("repair_reason", ""),
+                        it.get("status", ""),
+                    )
+                ).lower()
+                if q not in haystack:
+                    continue
+            results.append(it)
+        return results
+
+    def set_model_override(self, file_path: str, model: str) -> None:
+        """Mengatur override model manual ('', 'small', atau 'large-v3-turbo') untuk satu file."""
+        key = os.path.abspath(file_path)
+        clean_model = model.strip().lower()
+        if clean_model not in (MODEL_SMALL, MODEL_TURBO, "skip"):
+            self._model_overrides.pop(key, None)
+            clean_model = ""
+        else:
+            self._model_overrides[key] = clean_model
+
+        for it in self._items:
+            if os.path.abspath(it.get("path", "")) == key:
+                it["model_override"] = clean_model
+                break
+
+    def get_override_map(self) -> Dict[str, str]:
+        """Mengembalikan peta override {abs_path: model} untuk BatchProcessWorker."""
+        mapping: Dict[str, str] = {}
+        for it in self._items:
+            ov = it.get("model_override", "").strip().lower()
+            if ov in (MODEL_SMALL, MODEL_TURBO, "skip"):
+                mapping[it["path"]] = ov
+                if it.get("media_path"):
+                    mapping[it["media_path"]] = ov
+        return mapping
+
+    def update_item_status(
+        self,
+        file_path: str,
+        new_path: str,
+        new_status: str,
+        has_backup: bool,
+        mode: str = "lyrics",
+    ) -> None:
+        """Memperbarui status satu baris langsung di in-memory index setelah selesai diproses."""
+        abs_old = os.path.abspath(file_path)
+        for it in self._items:
+            if os.path.abspath(it.get("path", "")) == abs_old:
+                it["status"] = new_status
+                if new_path and os.path.exists(new_path):
+                    it["path"] = new_path
+                    it["filename"] = os.path.basename(new_path)
+                if has_backup:
+                    it["has_backup"] = "1"
+                if new_status in ("Optimal", "GPU Aligned", "Generated", "Di-generate Ulang", "Regenerated"):
+                    target_path = it.get("path", "")
+                    it["hallucination"] = "0"
+                    it["hallucination_reason"] = ""
+                    it["repair_reason"] = ""
+                    if target_path and os.path.isfile(target_path) and has_valid_lrc_timestamps(target_path):
+                        mtime_ns, fsize = get_file_signature(target_path)
+                        chash = compute_file_hash(target_path)
+                        it["aligned_verified"] = "1"
+                        it["verified_mtime_ns"] = str(mtime_ns)
+                        it["verified_hash"] = chash
+                        try:
+                            cache_now = load_library_cache()
+                            p_key = os.path.abspath(target_path)
+                            entry = cache_now.get(p_key)
+                            if not isinstance(entry, dict):
+                                ext = os.path.splitext(target_path)[1].lower()
+                                entry_mode = "lyrics" if ext == ".lrc" or mode == "lyrics" else "movie"
+                                entry = {"mtime_ns": mtime_ns, "size": fsize, "mode": entry_mode, "data": {}}
+                            entry["mtime_ns"] = mtime_ns
+                            entry["size"] = fsize
+                            if os.path.splitext(target_path)[1].lower() == ".lrc":
+                                entry["mode"] = "lyrics"
+                            elif mode == "movie":
+                                entry["mode"] = "movie"
+                            edata = entry.setdefault("data", {})
+                            edata["aligned_verified"] = "1"
+                            edata["verified_mtime_ns"] = str(mtime_ns)
+                            edata["verified_hash"] = chash
+                            edata["hallucination"] = "0"
+                            edata["hallucination_reason"] = ""
+                            edata["status"] = new_status
+                            cache_now[p_key] = entry
+                            save_library_cache(cache_now)
+                        except OSError:
+                            pass
+                it["quality_bucket"] = classify_quality_bucket(it)
+                break

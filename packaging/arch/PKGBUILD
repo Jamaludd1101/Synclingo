@@ -1,0 +1,39 @@
+# Maintainer: SyncLingo
+pkgname=synclingo
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Desktop AI studio for syncing and translating .LRC lyrics and .SRT/.ASS subtitles"
+arch=('x86_64')
+url="https://example.invalid/synclingo"
+license=('MIT')
+depends=('ffmpeg' 'glibc')
+optdepends=(
+    'cuda: NVIDIA GPU acceleration for faster-whisper'
+    'libnotify: KDE/desktop batch completion notifications'
+)
+source=()
+sha256sums=()
+
+build() {
+    local root_dir
+    root_dir="$(cd "${startdir}/../.." && pwd)"
+    cd "${root_dir}"
+    bash ./build_linux.sh
+}
+
+package() {
+    local root_dir
+    root_dir="$(cd "${startdir}/../.." && pwd)"
+
+    install -d "${pkgdir}/opt/synclingo"
+    cp -a "${root_dir}/dist/SyncLingo/." "${pkgdir}/opt/synclingo/"
+
+    install -d "${pkgdir}/usr/bin"
+    ln -sf /opt/synclingo/SyncLingo "${pkgdir}/usr/bin/synclingo"
+
+    install -Dm644 "${root_dir}/AppDir/usr/share/icons/hicolor/scalable/apps/synclingo.svg" \
+        "${pkgdir}/usr/share/icons/hicolor/scalable/apps/synclingo.svg"
+
+    install -Dm644 "${root_dir}/packaging/synclingo.desktop" \
+        "${pkgdir}/usr/share/applications/synclingo.desktop"
+}

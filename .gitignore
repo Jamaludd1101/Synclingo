@@ -1,0 +1,71 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.python-version
+
+# Dependency and virtual environments
+.venv/
+.venv-*/
+venv/
+.env
+.env.*
+!.env.example
+
+# Testing & caches
+.pytest_cache/
+.cache/
+.coverage
+htmlcov/
+
+# Build & packaging outputs
+build/
+dist/
+AppDir/
+*.spec
+!packaging/**/*.spec
+*.so
+*.dylib
+*.dll
+*.pyd
+*.zip
+*.tar.gz
+*.tar.zst
+*.AppImage
+*.exe
+*.pkg.tar.*
+packaging/arch/pkg/
+packaging/arch/src/
+packaging/arch/*.pkg.tar.zst
+
+# IDE and editor files
+.vscode/
+.idea/
+*.code-workspace
+*.sublime-project
+*.sublime-workspace
+
+# Operating system files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Temporary backups & runtime files
+.lrc_backup/
+.srt_backup/
+downloads/
+models/
+data/
+*.part
+*.part.meta.json
+*.tmp
+*.log
+crash_native.log
+
+# Whisper / ML model weights (downloaded at runtime, never committed)
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.onnx

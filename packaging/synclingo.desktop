@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=SyncLingo
+GenericName=Lyrics & Subtitle AI Studio
+Comment=AI Bilingual & Target-Only Sync for .LRC, .SRT, and .ASS subtitles
+Exec=synclingo %F
+Icon=synclingo
+Terminal=false
+Categories=AudioVideo;Utility;
+Keywords=lrc;srt;ass;subtitle;lyrics;whisper;translate;
+StartupWMClass=SyncLingo
