@@ -12,7 +12,7 @@ import os
 import re
 import statistics
 import threading
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Literal, Optional, Tuple
 
 from .backup_manager import BackupManager, decode_text_bytes, encoding_for_raw
 from .translator import MultiProviderTranslator, norm_banding
@@ -25,6 +25,25 @@ TAG_MARKER_GPU = "[re:stable-ts]"
 SKIP_WORDS = {"♪", "...", "instrumental", "music"}
 AUDIO_EXTENSIONS = (".flac", ".mp3", ".m4a", ".opus", ".ogg", ".wav")
 STATUS_NO_TEXT = "Siap Generate"
+LRCProfile = Literal[
+    "bilingual_lengkap",
+    "lrc_standar",
+    "karaoke_bersih",
+    "fooyin",
+    "standard",
+    "karaoke_clean",
+]
+
+
+def normalisasi_profil_lrc(profile: str) -> Literal["bilingual_lengkap", "lrc_standar", "karaoke_bersih"]:
+    """Mengubah nama lama atau nama kode menjadi nama profil LRC yang mudah dipahami."""
+    if profile in ("fooyin", "bilingual_lengkap"):
+        return "bilingual_lengkap"
+    if profile in ("standard", "lrc_standar"):
+        return "lrc_standar"
+    if profile in ("karaoke_clean", "karaoke_bersih"):
+        return "karaoke_bersih"
+    return "bilingual_lengkap"
 
 
 def format_lrc_metadata_headers(
@@ -120,41 +139,58 @@ def sisipkan_timestamp_kata(
     kecepatan_vokal: float = 21.0,
     is_baris_terakhir: bool = False,
     paksa_hitung_ulang: bool = True,
+    profile: LRCProfile = "bilingual_lengkap",
 ) -> str:
     """
-    Menyisipkan <mm:ss.xx> di setiap kata dengan kompensasi maju -0.06 detik
-    DAN <t_end> tepat di ujung kata terakhir agar Fooyin menyorot kata terakhir penuh.
+    Menyisipkan timestamp kata sesuai profil output LRC.
     """
     if not teks_asli or t_start is None:
         return teks_asli
 
     if paksa_hitung_ulang:
-        teks_asli = WORD_TS_PATTERN.sub("", teks_asli).strip()
-    elif WORD_TS_PATTERN.search(teks_asli):
-        return teks_asli
+        teks_asli = WORD_TS_PATTERN.sub("", teks_asli).replace("\u200b", "").strip()
+    elif WORD_TS_PATTERN.search(teks_asli) or "\u200b" in teks_asli:
+        teks_asli = WORD_TS_PATTERN.sub("", teks_asli).replace("\u200b", "").strip()
 
+    profile_name = normalisasi_profil_lrc(profile)
+    if profile_name == "lrc_standar":
+        return teks_asli
     kata_list = teks_asli.split()
     if not kata_list:
         return teks_asli
-
     durasi = hitung_durasi_baris(
         teks_asli, t_start, t_next, kecepatan_vokal, is_baris_terakhir
     )
     bobot = [max(1, len(re.sub(r"\W", "", k))) for k in kata_list]
     total_bobot = sum(bobot)
-
-    waktu_sekarang = max(0.0, t_start - 0.06) if t_start >= 0.06 else t_start
+    if profile_name == "karaoke_bersih":
+        waktu_sekarang = max(0.0, t_start)
+    else:
+        waktu_sekarang = max(0.0, t_start - 0.06) if t_start >= 0.06 else t_start
 
     hasil_kata: List[str] = []
-    for kata, b in zip(kata_list, bobot):
+    for idx, (kata, b) in enumerate(zip(kata_list, bobot)):
+        if profile_name == "karaoke_bersih" and idx > 0:
+            waktu_sekarang = max(waktu_sekarang, t_start)
         hasil_kata.append(f"{format_kata_ts(waktu_sekarang)}{kata}")
-        waktu_sekarang += durasi * (b / total_bobot)
+        next_time = waktu_sekarang + durasi * (b / total_bobot)
+        if profile_name == "karaoke_bersih":
+            next_time = max(next_time, waktu_sekarang + 0.02)
+        waktu_sekarang = next_time
 
-    hasil_kata[-1] = f"{hasil_kata[-1]}{format_kata_ts(waktu_sekarang)}"
+    if profile_name == "bilingual_lengkap":
+        hasil_kata[-1] = f"{hasil_kata[-1]}{format_kata_ts(waktu_sekarang)}"
+    elif profile_name == "karaoke_bersih":
+        end_time = max(waktu_sekarang, t_start + 0.02)
+        hasil_kata[-1] = f"{hasil_kata[-1]}{format_kata_ts(end_time)}"
     return " ".join(hasil_kata)
 
 
-def format_baris_terjemahan(teks: str, t_start: Optional[float]) -> str:
+def format_baris_terjemahan(
+    teks: str,
+    t_start: Optional[float],
+    profile: LRCProfile = "bilingual_lengkap",
+) -> str:
     """
     Membungkus terjemahan dalam kurung (...) dan menambahkan <t_start+0.01>\u200b
     agar Fooyin tidak menebalkan kata terakhir terjemahan.
@@ -164,7 +200,7 @@ def format_baris_terjemahan(teks: str, t_start: Optional[float]) -> str:
         return ""
     if not (bersih.startswith("(") and bersih.endswith(")")):
         bersih = f"({bersih})"
-    if t_start is not None:
+    if normalisasi_profil_lrc(profile) == "bilingual_lengkap" and t_start is not None:
         return f"{bersih}{format_kata_ts(t_start + 0.01)}\u200b"
     return bersih
 
@@ -172,12 +208,35 @@ def format_baris_terjemahan(teks: str, t_start: Optional[float]) -> str:
 def sudah_bilingual(lines: List[str]) -> bool:
     """Mendeteksi apakah file LRC sudah berisi baris asli + baris terjemahan."""
     ts_list: List[str] = []
+    parsed: List[Tuple[Optional[float], str]] = []
     for line in lines:
         m = LINE_PATTERN.match(line.strip())
         if m and m.group(2).strip():
             ts_list.append(m.group(1))
+            parsed.append((parse_detik(m.group(1)), m.group(2).strip()))
     duplikat = len(ts_list) - len(set(ts_list))
-    return len(ts_list) > 0 and duplikat >= max(3, len(ts_list) // 4)
+    if len(ts_list) > 0 and duplikat >= max(3, len(ts_list) // 4):
+        return True
+
+    for (t_curr, text_curr), (t_next, text_next) in zip(parsed, parsed[1:]):
+        if t_curr is None or t_next is None:
+            continue
+        clean_next = WORD_TS_PATTERN.sub("", text_next).replace("\u200b", "").strip()
+        if (
+            clean_next.startswith("(")
+            and clean_next.endswith(")")
+            and 0.0 <= t_next - t_curr <= 0.05
+        ):
+            return True
+    return False
+
+
+def format_closing_timestamp(candidate: float, previous: Optional[float] = None) -> str:
+    """Membentuk timestamp penutup yang monotonik tanpa mundur atau duplikat."""
+    result = max(0.0, candidate)
+    if previous is not None:
+        result = max(result, previous + 0.01)
+    return format_baris_ts(result)
 
 
 def cari_audio_pendamping(lrc_path: str) -> Optional[str]:
@@ -452,11 +511,14 @@ class LRCEngine:
         target_lang: str = "id",
         create_backup: bool = True,
         stop_check: Optional[Callable[[], bool]] = None,
+        profile: LRCProfile = "bilingual_lengkap",
+        keep_closing_blank: bool = True,
     ) -> bool:
         """
         Memproses satu file .lrc untuk terjemahan bilingual & penyisipan
         timestamp karaoke per kata berbasis kecepatan vokal.
         """
+        profile = normalisasi_profil_lrc(profile)
         nama = os.path.basename(lrc_path)
         with open(lrc_path, "rb") as f:
             mentah = f.read()
@@ -506,6 +568,8 @@ class LRCEngine:
                 base_folder,
                 enable_word_sync=enable_word_sync,
                 create_backup=create_backup,
+                profile=profile,
+                keep_closing_blank=keep_closing_blank,
             )
 
         meta_header: List[str] = []
@@ -561,8 +625,11 @@ class LRCEngine:
         baru = [m + "\n" for m in meta_header]
         idx_terakhir_berisi = idx_list[-1]
         t_akhir_terhitung: Optional[float] = None
+        waktu_timestamp_sebelumnya: Optional[float] = None
 
         for i, (t_start, ts, teks_asli, teks_bersih) in enumerate(entri_lirik):
+            if t_start is not None:
+                waktu_timestamp_sebelumnya = t_start
             is_last_line = i == idx_terakhir_berisi
             t_next: Optional[float] = None
             if not is_last_line:
@@ -583,6 +650,7 @@ class LRCEngine:
                     kecepatan_vokal=kecepatan_vokal,
                     is_baris_terakhir=is_last_line,
                     paksa_hitung_ulang=True,
+                    profile=profile,
                 )
             else:
                 teks_asli_kata = WORD_TS_PATTERN.sub("", teks_asli).strip()
@@ -592,7 +660,12 @@ class LRCEngine:
             if enable_bilingual:
                 indo = peta_terjemahan.get(i, "").strip()
                 if indo and norm_banding(indo) != norm_banding(teks_bersih):
-                    baru.append(f"{ts} {format_baris_terjemahan(indo, t_start)}\n")
+                    translation_text = format_baris_terjemahan(indo, t_start, profile)
+                    if profile in ("lrc_standar", "karaoke_bersih") and t_start is not None:
+                        translation_ts = format_baris_ts(t_start + 0.01)
+                    else:
+                        translation_ts = ts
+                    baru.append(f"{translation_ts} {translation_text}\n")
 
             if is_last_line and t_start is not None:
                 dur = hitung_durasi_baris(
@@ -600,8 +673,15 @@ class LRCEngine:
                 )
                 t_akhir_terhitung = t_start + dur + 0.25
 
-        if enable_word_sync and t_akhir_terhitung is not None:
-            baru.append(f"{format_baris_ts(t_akhir_terhitung)} \n")
+        if (
+            profile != "lrc_standar"
+            and keep_closing_blank
+            and enable_word_sync
+            and t_akhir_terhitung is not None
+        ):
+            baru.append(
+                f"{format_closing_timestamp(t_akhir_terhitung, waktu_timestamp_sebelumnya)} \n"
+            )
 
         self.backup_manager.atomic_write_lines(
             lrc_path,
@@ -621,8 +701,11 @@ class LRCEngine:
         base_folder: str,
         enable_word_sync: bool = True,
         create_backup: bool = True,
+        profile: LRCProfile = "bilingual_lengkap",
+        keep_closing_blank: bool = True,
     ) -> bool:
         """Memperbarui file LRC bilingual eksisting dengan tempo adaptif & tag penutup."""
+        profile = normalisasi_profil_lrc(profile)
         nama = os.path.basename(lrc_path)
         parsed = []
         for line in lines:
@@ -660,11 +743,15 @@ class LRCEngine:
         ada_perubahan = False
         ada_penutup_kosong = False
         t_akhir_terhitung: Optional[float] = None
+        waktu_timestamp_sebelumnya: Optional[float] = None
 
         for tipe, ts, t_start, teks, raw in parsed:
             if tipe == "lyric" and ts is not None:
                 urutan = kemunculan_ts.get(ts, 0)
                 kemunculan_ts[ts] = urutan + 1
+                waktu_sebelum_baris = waktu_timestamp_sebelumnya
+                if t_start is not None:
+                    waktu_timestamp_sebelumnya = t_start
 
                 if not teks:
                     if (
@@ -673,7 +760,15 @@ class LRCEngine:
                         and t_start > waktu_terakhir_lirik
                     ):
                         ada_penutup_kosong = True
-                    baris_jadi = ts
+                    if profile == "lrc_standar" or (
+                        profile == "karaoke_bersih" and not keep_closing_blank
+                    ):
+                        ada_perubahan = True
+                        continue
+                    if t_start is not None:
+                        baris_jadi = format_closing_timestamp(t_start, waktu_sebelum_baris)
+                    else:
+                        baris_jadi = ts
                 elif urutan == 0:
                     is_last_line = (
                         waktu_terakhir_lirik is not None
@@ -691,9 +786,12 @@ class LRCEngine:
                             kecepatan_vokal=kecepatan_vokal,
                             is_baris_terakhir=is_last_line,
                             paksa_hitung_ulang=True,
+                            profile=profile,
                         )
                     else:
-                        teks_kata = WORD_TS_PATTERN.sub("", teks).strip()
+                        teks_kata = WORD_TS_PATTERN.sub("", teks).replace("\u200b", "").strip()
+                        if profile == "lrc_standar":
+                            teks_kata = teks_kata
 
                     if is_last_line and t_start is not None:
                         teks_polos = WORD_TS_PATTERN.sub("", teks).strip()
@@ -704,7 +802,11 @@ class LRCEngine:
                     baris_jadi = f"{ts} {teks_kata}"
                 else:
                     teks_terjemahan = format_baris_terjemahan(teks, t_start)
-                    baris_jadi = f"{ts} {teks_terjemahan}"
+                    if profile in ("lrc_standar", "karaoke_bersih") and t_start is not None:
+                        ts_terjemahan = format_baris_ts(t_start + 0.01)
+                    else:
+                        ts_terjemahan = ts
+                    baris_jadi = f"{ts_terjemahan} {format_baris_terjemahan(teks, t_start, profile)}"
 
                 if baris_jadi != raw:
                     ada_perubahan = True
@@ -712,8 +814,16 @@ class LRCEngine:
             else:
                 baru.append(raw + "\n")
 
-        if enable_word_sync and not ada_penutup_kosong and t_akhir_terhitung is not None:
-            baru.append(f"{format_baris_ts(t_akhir_terhitung)} \n")
+        if (
+            profile != "lrc_standar"
+            and keep_closing_blank
+            and enable_word_sync
+            and not ada_penutup_kosong
+            and t_akhir_terhitung is not None
+        ):
+            baru.append(
+                f"{format_closing_timestamp(t_akhir_terhitung, waktu_timestamp_sebelumnya)} \n"
+            )
             ada_perubahan = True
 
         if not ada_perubahan:

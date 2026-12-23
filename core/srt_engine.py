@@ -25,6 +25,17 @@ VIDEO_EXTENSIONS = (
 SUBTITLE_EXTENSIONS = (".srt", ".ass")
 STATUS_NO_TEXT = "Siap Generate"
 
+
+def clean_external_process_env() -> Dict[str, str]:
+    """Menjalankan FFmpeg/FFprobe dengan pustaka sistem, bukan _internal PyInstaller."""
+    env = os.environ.copy()
+    env.pop("LD_LIBRARY_PATH", None)
+    env.pop("LD_LIBRARY_PATH_64", None)
+    original_ld_path = env.pop("LD_LIBRARY_PATH_ORIG", None)
+    if original_ld_path:
+        env["LD_LIBRARY_PATH"] = original_ld_path
+    return env
+
 SRT_BLOCK_PATTERN = re.compile(
     r"(\d+)\s*\r?\n(\d{2}:\d{2}:\d{2}[,\.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,\.]\d{3})([^\r\n]*)\r?\n([\s\S]*?)(?=\r?\n\r?\n|\Z)"
 )
@@ -314,7 +325,13 @@ def probe_media_streams(video_path: str, timeout: float = 8.0) -> Dict[str, obje
         video_path,
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=clean_external_process_env(),
+        )
         if proc.returncode != 0:
             return result
         data = json.loads(proc.stdout or "{}")
@@ -409,7 +426,13 @@ def extract_subtitle_track(
         tmp_path,
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=clean_external_process_env(),
+        )
         if proc.returncode == 0 and os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
             os.replace(tmp_path, output_path)
             return output_path

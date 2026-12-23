@@ -26,6 +26,7 @@ from .backup_manager import BackupManager, decode_text_bytes
 from .library_index import is_hallucinated_line
 from .lrc_engine import (
     LINE_PATTERN,
+    LRCProfile,
     SINGLE_TS_PATTERN,
     SKIP_WORDS,
     TAG_MARKER_GPU,
@@ -36,8 +37,10 @@ from .lrc_engine import (
     format_baris_terjemahan,
     format_baris_ts,
     format_kata_ts,
+    format_closing_timestamp,
     format_lrc_metadata_headers,
     hitung_kecepatan_vokal,
+    normalisasi_profil_lrc,
     parse_detik,
     sisipkan_timestamp_kata,
 )
@@ -55,6 +58,17 @@ torch = None
 stable_whisper = None
 whisper = None
 faster_whisper_cls = None
+
+
+def clean_external_process_env() -> Dict[str, str]:
+    """Menghapus library path bundel agar FFmpeg/FFprobe memakai pustaka sistem yang cocok."""
+    env = os.environ.copy()
+    env.pop("LD_LIBRARY_PATH", None)
+    env.pop("LD_LIBRARY_PATH_64", None)
+    original_ld_path = env.pop("LD_LIBRARY_PATH_ORIG", None)
+    if original_ld_path:
+        env["LD_LIBRARY_PATH"] = original_ld_path
+    return env
 
 
 def _patch_pyav_metadata_errors() -> None:
@@ -407,6 +421,7 @@ class GPUForcedAligner:
         self.drift_threshold = 2.5
         self.last_error: str = ""
         self.last_status: str = ""
+        self.last_audio_error: str = ""
 
     def _log(self, msg: str) -> None:
         if self.log_callback:
@@ -617,8 +632,16 @@ class GPUForcedAligner:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
 
-    def _format_segments(self, segments: List[Dict], fmt: str, metadata: Optional[Dict[str, object]] = None) -> str:
+    def _format_segments(
+        self,
+        segments: List[Dict],
+        fmt: str,
+        metadata: Optional[Dict[str, object]] = None,
+        profile: LRCProfile = "bilingual_lengkap",
+        keep_closing_blank: bool = True,
+    ) -> str:
         """Memformat daftar segmen bersih menjadi teks .lrc, .srt, atau .ass."""
+        profile = normalisasi_profil_lrc(profile)
         if fmt == "srt":
             blocks: List[str] = []
             for idx, seg in enumerate(segments, 1):
@@ -658,6 +681,7 @@ class GPUForcedAligner:
         header_count = len(lrc_lines)
         lrc_lines.append(f"{TAG_MARKER_GPU}\n")
         last_end: Optional[float] = None
+        previous_word_time: Optional[float] = None
         for seg in segments:
             start = seg["start"]
             text = seg["text"].strip()
@@ -671,18 +695,30 @@ class GPUForcedAligner:
                     w_start = float(w.get("start", start))
                     w_end = float(w.get("end", w_start + 0.1))
                     if w_text:
+                        if profile == "karaoke_bersih":
+                            if previous_word_time is not None:
+                                w_start = max(w_start, previous_word_time + 0.02)
+                            w_end = max(w_end, w_start + 0.02)
                         if idx_w == len(words) - 1:
-                            parts.append(f"{format_kata_ts(w_start)}{w_text}{format_kata_ts(w_end)}")
+                            if profile == "lrc_standar":
+                                parts.append(w_text)
+                            else:
+                                parts.append(f"{format_kata_ts(w_start)}{w_text}{format_kata_ts(w_end)}")
                             last_end = w_end
                         else:
-                            parts.append(f"{format_kata_ts(w_start)}{w_text}")
+                            if profile == "lrc_standar":
+                                parts.append(w_text)
+                            else:
+                                parts.append(f"{format_kata_ts(w_start)}{w_text}")
+                        previous_word_time = w_end
                 if parts:
                     text = " ".join(parts)
             lrc_lines.append(f"{format_baris_ts(start)} {text}\n")
         if len(lrc_lines) <= header_count + 1:
             return ""
-        if last_end is not None:
-            lrc_lines.append(f"{format_baris_ts(last_end + 0.30)} \n")
+        if profile != "lrc_standar" and keep_closing_blank and last_end is not None:
+            previous_line = parse_detik(format_baris_ts(max(0.0, last_end - 0.30)))
+            lrc_lines.append(f"{format_closing_timestamp(last_end + 0.30, previous_line)} \n")
         return "".join(lrc_lines)
 
     def _load_audio_as_float32(self, media_path: str) -> "Optional[object]":
@@ -716,10 +752,12 @@ class GPUForcedAligner:
                     raw = wf.readframes(wf.getnframes())
                 return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
         except Exception as exc:
+            self.last_audio_error = str(exc)
             self._log(f"[AUDIO] Gagal membaca WAV sementara ({os.path.basename(media_path)}): {exc}")
             return None
         finally:
             tmp_ctx.cleanup()
+        self.last_audio_error = "FFmpeg gagal mengekstrak audio menjadi WAV 16 kHz mono"
         return None
 
     def _run_transcribe_once(
@@ -781,7 +819,13 @@ class GPUForcedAligner:
             _patch_pyav_metadata_errors()
             fw_input = self._load_audio_as_float32(media_path)
             if fw_input is None:
-                self._log(f"[AUDIO] Fallback ke jalur decoder bawaan untuk {os.path.basename(media_path)}")
+                if self.last_audio_error:
+                    raise RuntimeError(
+                        f"{self.last_audio_error}: {os.path.basename(media_path)}"
+                    )
+                self._log(
+                    f"[AUDIO] Fallback ke jalur decoder bawaan untuk {os.path.basename(media_path)}"
+                )
                 fw_input = media_path
             seg_gen, _info = self._model.transcribe(fw_input, **fw_kwargs)
             results: List[Dict] = []
@@ -869,9 +913,29 @@ class GPUForcedAligner:
             chunk_wav,
         ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-            return proc.returncode == 0 and os.path.exists(chunk_wav) and os.path.getsize(chunk_wav) > 0
-        except Exception:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                env=clean_external_process_env(),
+            )
+            ok = proc.returncode == 0 and os.path.exists(chunk_wav) and os.path.getsize(chunk_wav) > 0
+            if not ok:
+                stderr = (proc.stderr or "").strip()
+                self.last_audio_error = (
+                    f"FFmpeg gagal membaca '{os.path.basename(media_path)}'"
+                    + (f": {stderr}" if stderr else "")
+                )
+                self._log(f"[FFmpeg] {self.last_audio_error}")
+            return ok
+        except subprocess.TimeoutExpired:
+            self.last_audio_error = f"FFmpeg timeout saat membaca '{os.path.basename(media_path)}'"
+            self._log(f"[FFmpeg] {self.last_audio_error}")
+            return False
+        except Exception as exc:
+            self.last_audio_error = f"FFmpeg error saat membaca '{os.path.basename(media_path)}': {exc}"
+            self._log(f"[FFmpeg] {self.last_audio_error}")
             return False
 
     def transcribe_media(
@@ -892,6 +956,8 @@ class GPUForcedAligner:
         resume_partial: bool = True,
         chunk_progress_callback: Optional[Callable[[int, int, float], None]] = None,
         vad_enabled: bool = True,
+        profile: LRCProfile = "bilingual_lengkap",
+        keep_closing_blank: bool = True,
     ) -> Optional[str]:
         """
         Mentranskripsi audio/video menjadi .lrc, .srt, atau .ass dengan:
@@ -900,6 +966,7 @@ class GPUForcedAligner:
         - filter anti-halusinasi pasca-transkripsi
         - pemrosesan bertahap per chunk 12 menit untuk film panjang
         """
+        profile = normalisasi_profil_lrc(profile)
         self.last_error = ""
         self.last_status = ""
         if not media_path or not os.path.isfile(media_path):
@@ -1036,7 +1103,13 @@ class GPUForcedAligner:
                             self._log(f"[ANTI-HALUSINASI] Membuang {dropped_c} baris berulang di chunk {c_idx + 1}.")
                         all_segments.extend(clean_chunk)
                         # Simpan progres sementara + sidecar metadata untuk auto-resume
-                        partial_text = self._format_segments(all_segments, fmt, metadata=meta_info if fmt == 'lrc' else None)
+                        partial_text = self._format_segments(
+                            all_segments,
+                            fmt,
+                            metadata=meta_info if fmt == 'lrc' else None,
+                            profile=profile,
+                            keep_closing_blank=keep_closing_blank,
+                        )
                         if partial_text:
                             self._atomic_write_text(part_file, partial_text)
                             try:
@@ -1172,7 +1245,13 @@ class GPUForcedAligner:
             if fmt == "lrc" and not float(meta_info.get("duration_sec", 0.0) or 0.0) and all_segments:
                 meta_info["duration_sec"] = float(all_segments[-1].get("end", 0.0) or 0.0)
 
-            content = self._format_segments(all_segments, fmt, metadata=meta_info if fmt == "lrc" else None)
+            content = self._format_segments(
+                all_segments,
+                fmt,
+                metadata=meta_info if fmt == "lrc" else None,
+                profile=profile,
+                keep_closing_blank=keep_closing_blank,
+            )
             if not content:
                 self.last_error = "Gagal memformat segmen transkripsi menjadi file output"
                 self._log(f"[GAGAL - FORMAT] {nama_media}: {self.last_error}")
@@ -1210,11 +1289,14 @@ class GPUForcedAligner:
         enable_bilingual: bool = True,
         create_backup: bool = True,
         stop_check: Optional[Callable[[], bool]] = None,
+        profile: LRCProfile = "bilingual_lengkap",
+        keep_closing_blank: bool = True,
     ) -> Optional[str]:
         """
         Memprioritaskan lirik tertanam (embedded lyrics) untuk langsung melakukan
         forced alignment timestamp sebelum menjalankan transkripsi penuh dari nol.
         """
+        profile = normalisasi_profil_lrc(profile)
         lines = [ln.strip() for ln in embedded_text.splitlines() if ln.strip()]
         if not lines:
             return None
@@ -1241,6 +1323,8 @@ class GPUForcedAligner:
             enable_bilingual=enable_bilingual,
             force=True,
             create_backup=False,
+            profile=profile,
+            keep_closing_blank=keep_closing_blank,
             stop_check=stop_check,
         )
         return target_lrc if res == "OK" else None
@@ -1405,11 +1489,14 @@ class GPUForcedAligner:
         repair_only: bool = False,
         create_backup: bool = True,
         stop_check: Optional[Callable[[], bool]] = None,
+        profile: LRCProfile = "bilingual_lengkap",
+        keep_closing_blank: bool = True,
     ) -> str:
         """
         Menyelaraskan waktu per kata pada file .lrc menggunakan stable-ts GPU.
         Mengembalikan status singkat: 'OK', 'SKIPPED', atau 'FAILED'.
         """
+        profile = normalisasi_profil_lrc(profile)
         nama = os.path.basename(lrc_path)
         audio_path = cari_audio_pendamping(lrc_path)
         if not audio_path:
@@ -1606,6 +1693,8 @@ class GPUForcedAligner:
             for i, (t_orig, ts_orig, asli, terj_lama) in enumerate(entri):
                 terjemahan = peta_terj_baru.get(i, terj_lama)
                 if i not in peta_baris_kata:
+                    if profile in ("lrc_standar", "karaoke_bersih"):
+                        asli = WORD_TS_PATTERN.sub("", asli).replace("\u200b", "").strip()
                     baru.append(f"{ts_orig} {asli}\n" if asli else f"{ts_orig}\n")
                     continue
 
@@ -1627,30 +1716,64 @@ class GPUForcedAligner:
                         kecepatan_vokal=kecepatan_fallback,
                         is_baris_terakhir=(i == idx_terakhir_berisi),
                         paksa_hitung_ulang=True,
+                        profile=profile,
                     )
                     baru.append(f"{ts_orig} {teks_fallback}\n")
                     if enable_bilingual and terjemahan:
-                        baru.append(f"{ts_orig} {format_baris_terjemahan(terjemahan, t_orig)}\n")
+                        translation_ts = (
+                            format_baris_ts(t_orig + 0.01)
+                            if profile in ("lrc_standar", "karaoke_bersih")
+                            else ts_orig
+                        )
+                        baru.append(
+                            f"{translation_ts} {format_baris_terjemahan(terjemahan, t_orig, profile)}\n"
+                        )
                     continue
 
                 ts_baris = format_baris_ts(t_baris)
                 potongan: List[str] = []
+                previous_word_time: Optional[float] = None
                 for idx_k, (w_start, w_end, k_teks) in enumerate(daftar_kata):
                     if w_start is not None:
+                        if profile == "karaoke_bersih" and previous_word_time is not None:
+                            w_start = max(w_start, previous_word_time + 0.02)
                         if idx_k == len(daftar_kata) - 1 and w_end is not None:
-                            potongan.append(f"{format_kata_ts(w_start)}{k_teks}{format_kata_ts(w_end)}")
+                            if profile == "karaoke_bersih":
+                                w_end = max(w_end, w_start + 0.02)
+                            if profile == "lrc_standar":
+                                potongan.append(k_teks)
+                            else:
+                                potongan.append(f"{format_kata_ts(w_start)}{k_teks}{format_kata_ts(w_end)}")
                             waktu_selesai_terakhir = w_end
                         else:
-                            potongan.append(f"{format_kata_ts(w_start)}{k_teks}")
+                            if profile == "lrc_standar":
+                                potongan.append(k_teks)
+                            else:
+                                potongan.append(f"{format_kata_ts(w_start)}{k_teks}")
+                        previous_word_time = w_end
                     else:
                         potongan.append(k_teks)
 
                 baru.append(f"{ts_baris} {' '.join(potongan)}\n")
                 if enable_bilingual and terjemahan:
-                    baru.append(f"{ts_baris} {format_baris_terjemahan(terjemahan, t_baris)}\n")
+                    translation_ts = (
+                        format_baris_ts(t_baris + 0.01)
+                        if profile in ("lrc_standar", "karaoke_bersih")
+                        else ts_baris
+                    )
+                    baru.append(
+                        f"{translation_ts} {format_baris_terjemahan(terjemahan, t_baris, profile)}\n"
+                    )
 
-            if waktu_selesai_terakhir is not None:
-                baru.append(f"{format_baris_ts(waktu_selesai_terakhir + 0.30)} \n")
+            if (
+                profile != "lrc_standar"
+                and keep_closing_blank
+                and waktu_selesai_terakhir is not None
+            ):
+                previous_line = parse_detik(format_baris_ts(max(0.0, waktu_selesai_terakhir - 0.30)))
+                baru.append(
+                    f"{format_closing_timestamp(waktu_selesai_terakhir + 0.30, previous_line)} \n"
+                )
 
             self.backup_manager.atomic_write_lines(
                 lrc_path,

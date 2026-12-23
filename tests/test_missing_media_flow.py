@@ -13,6 +13,7 @@ from pathlib import Path
 import sys
 import tempfile
 from unittest.mock import MagicMock, patch
+import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -89,7 +90,9 @@ def test_song_without_lrc_and_without_musicbrainz_metadata(tmp_path: Path | None
             return [_MockSeg(1.0, 4.5, "Hello night sky", [_MockWord("Hello", 1.0, 1.8), _MockWord("night", 1.9, 2.5), _MockWord("sky", 2.6, 3.5)])], None
 
         aligner._model.transcribe.side_effect = fake_transcribe
-        with patch.object(aligner, "ensure_model_loaded", return_value=None):
+        with patch.object(aligner, "ensure_model_loaded", return_value=None), patch.object(
+            aligner, "_load_audio_as_float32", return_value=np.zeros(1600, dtype=np.float32)
+        ):
             with patch.object(aligner, "align_lrc_file", side_effect=AssertionError("Forced alignment tidak boleh dipanggil")):
                 out = aligner.transcribe_media(
                     media_path=str(audio_file),
@@ -132,7 +135,9 @@ def test_video_without_srt_and_without_softsub(tmp_path: Path | None = None) -> 
             return [_MockSeg(0.5, 3.0, "Welcome back everyone.")], None
 
         aligner._model.transcribe.side_effect = fake_transcribe
-        with patch.object(aligner, "ensure_model_loaded", return_value=None):
+        with patch.object(aligner, "ensure_model_loaded", return_value=None), patch.object(
+            aligner, "_load_audio_as_float32", return_value=np.zeros(1600, dtype=np.float32)
+        ):
             with patch("core.gpu_aligner.probe_media_streams", return_value={"duration": 120.0, "subtitles": [], "audio_tracks": []}):
                 out = aligner.transcribe_media(
                     media_path=str(video_file),
@@ -150,6 +155,33 @@ def test_video_without_srt_and_without_softsub(tmp_path: Path | None = None) -> 
         assert "-->" in srt_text
         assert "Welcome back everyone." in srt_text
         assert STATUS_NO_TEXT == "Siap Generate"
+    finally:
+        if ctx is not None:
+            ctx.cleanup()
+
+
+def test_failed_audio_extraction_never_falls_back_to_raw_path(tmp_path: Path | None = None) -> None:
+    """Jika FFmpeg gagal, faster-whisper tidak boleh menerima kembali FLAC/MP4 mentah."""
+    ctx = None
+    if tmp_path is None:
+        ctx = tempfile.TemporaryDirectory()
+        tmp_path = Path(ctx.name)
+    try:
+        media_file = tmp_path / "broken.flac"
+        media_file.write_bytes(b"not-a-real-flac")
+        aligner, _logs = _make_aligner(tmp_path)
+        aligner._model = MagicMock()
+        aligner.last_audio_error = "FFmpeg gagal membaca audio uji"
+
+        with patch.object(aligner, "_load_audio_as_float32", return_value=None):
+            try:
+                aligner._run_transcribe_once(str(media_file), None, False)
+            except RuntimeError as exc:
+                assert "FFmpeg gagal membaca audio uji" in str(exc)
+            else:
+                raise AssertionError("Ekstraksi gagal harus menghasilkan RuntimeError")
+
+        aligner._model.transcribe.assert_not_called()
     finally:
         if ctx is not None:
             ctx.cleanup()
