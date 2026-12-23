@@ -200,6 +200,45 @@ def test_target_only_existing_bilingual_srt_never_calls_api():
         assert "(Setelah lulus universitas" not in out
 
 
+def test_target_only_existing_wrapped_bilingual_srt_never_calls_api():
+    class NoApiTranslator:
+        def __init__(self):
+            self.calls = 0
+
+        def translate_batch(self, texts, source_lang="auto", target_lang="id"):
+            self.calls += len(texts)
+            return [f"SHOULD_NOT_TRANSLATE:{t}" for t in texts]
+
+    with tempfile.TemporaryDirectory() as td:
+        srt_path = pathlib.Path(td) / "bilingual-wrapped.srt"
+        srt_path.write_text(
+            "1\n"
+            "00:00:01,000 --> 00:00:03,000\n"
+            "大学を出て一応大手と言われるゼネコンに入社し\n"
+            "大学を出て一応大手と言われるゼネコンに入社し\n"
+            "(Setelah lulus universitas, saya bergabung dengan\n"
+            "kontraktor umum.)\n",
+            encoding="utf-8",
+        )
+
+        translator = NoApiTranslator()
+        stats = srt_mod.translate_subtitle_target_only(
+            str(srt_path),
+            translator,
+            target_lang="id",
+            source_lang="ja",
+            create_backup=False,
+        )
+
+        assert translator.calls == 0
+        assert stats["fallback_count"] == 0
+        out = srt_path.read_text(encoding="utf-8")
+        assert "大学を出て" not in out
+        assert "Setelah lulus universitas" in out
+        assert "kontraktor umum." in out
+        assert out.count("大学を出て") == 0
+
+
 def test_bilingual_cleanup_preserves_single_language_sdh_parentheses():
     sdh = "(sighs)"
     assert srt_mod.strip_existing_bilingual_source(
@@ -214,6 +253,30 @@ def test_bilingual_cleanup_preserves_single_language_sdh_parentheses():
         target_lang="id",
         is_ass=False,
     ) == "Setelah lulus universitas"
+
+
+def test_bilingual_cleanup_handles_wrapped_translation_lines():
+    wrapped_srt = (
+        "大学を出て一応大手と言われるゼネコンに入社し\n"
+        "大学を出て一応大手と言われるゼネコンに入社し\n"
+        "(Setelah lulus universitas, saya bergabung dengan\n"
+        "kontraktor umum.)"
+    )
+    assert srt_mod.strip_existing_bilingual_source(
+        wrapped_srt,
+        target_lang="id",
+        is_ass=False,
+    ) == "Setelah lulus universitas, saya bergabung dengan\nkontraktor umum."
+
+    wrapped_ass = (
+        r"{\pos(100,200)}大学を出て一応大手と言われるゼネコンに入社し"
+        r"\N(Setelah lulus universitas,\Nkontraktor umum.)"
+    )
+    assert srt_mod.strip_existing_bilingual_source(
+        wrapped_ass,
+        target_lang="id",
+        is_ass=True,
+    ) == r"Setelah lulus universitas,\Nkontraktor umum."
 
 
 def test_target_only_srt_html_two_speaker_and_api_fallback():

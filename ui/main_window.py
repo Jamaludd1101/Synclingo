@@ -1466,8 +1466,12 @@ class SyncLingoMainWindow(QMainWindow):
 
     def _build_options_menu(self) -> None:
         self.options_menu.clear()
-        self.options_menu.addSection(tr("src_tip"))
-        src_menu = self.options_menu.addMenu(tr("src_tip"))
+        self.options_menu.setToolTipsVisible(True)
+
+        self.options_menu.addSection(tr("opt_sec_lang"))
+        src_menu = self.options_menu.addMenu(tr("opt_src_label"))
+        src_menu.setToolTipsVisible(True)
+        src_menu.menuAction().setToolTip(tr("src_tip"))
         for i in range(self.combo_src_lang.count()):
             text = self.combo_src_lang.itemText(i)
             data = self.combo_src_lang.itemData(i)
@@ -1476,8 +1480,9 @@ class SyncLingoMainWindow(QMainWindow):
             act.setChecked(self.combo_src_lang.currentData() == data)
             act.triggered.connect(lambda _c=False, d=data: self.combo_src_lang.setCurrentIndex(self.combo_src_lang.findData(d)))
 
-        self.options_menu.addSection(tr("api_tip"))
-        api_menu = self.options_menu.addMenu(tr("api_tip"))
+        api_menu = self.options_menu.addMenu(tr("opt_api_label"))
+        api_menu.setToolTipsVisible(True)
+        api_menu.menuAction().setToolTip(tr("api_tip"))
         for i in range(self.combo_api_priority.count()):
             text = self.combo_api_priority.itemText(i)
             data = self.combo_api_priority.itemData(i)
@@ -1486,18 +1491,22 @@ class SyncLingoMainWindow(QMainWindow):
             act.setChecked(self.combo_api_priority.currentData() == data)
             act.triggered.connect(lambda _c=False, d=data: self.combo_api_priority.setCurrentIndex(self.combo_api_priority.findData(d)))
 
+        self.options_menu.addSection(tr("opt_sec_sync"))
         if self._current_mode == "lyrics":
             act = self.options_menu.addAction(tr("tgl_karaoke"))
+            act.setToolTip(tr("tgl_karaoke_tip"))
             act.setCheckable(True)
             act.setChecked(self.toggle_gpu_word_sync.isChecked())
             act.toggled.connect(self.toggle_gpu_word_sync.setChecked)
 
             act = self.options_menu.addAction(tr("tgl_force_realign"))
+            act.setToolTip(tr("tgl_force_realign_tip"))
             act.setCheckable(True)
             act.setChecked(self.toggle_force_realign.isChecked())
             act.toggled.connect(self.toggle_force_realign.setChecked)
         else:
             act = self.options_menu.addAction(tr("tgl_extract_sub"))
+            act.setToolTip(tr("tgl_extract_sub_tip"))
             act.setCheckable(True)
             act.setChecked(self.toggle_extract_sub.isChecked())
             act.toggled.connect(self.toggle_extract_sub.setChecked)
@@ -1522,18 +1531,22 @@ class SyncLingoMainWindow(QMainWindow):
             max_action.setDefaultWidget(max_widget)
             self.options_menu.addAction(max_action)
 
+        self.options_menu.addSection(tr("opt_sec_safety"))
         act = self.options_menu.addAction(tr("tgl_auto_backup"))
+        act.setToolTip(tr("tgl_auto_backup_tip"))
         act.setCheckable(True)
         act.setChecked(self.toggle_auto_backup.isChecked())
         act.toggled.connect(self.toggle_auto_backup.setChecked)
 
         act = self.options_menu.addAction(tr("tgl_force_regen"))
+        act.setToolTip(tr("tgl_force_regen_tip"))
         act.setCheckable(True)
         act.setChecked(self.toggle_auto_generate.isChecked())
         act.toggled.connect(self.toggle_auto_generate.setChecked)
 
         self.options_menu.addSeparator()
         act = self.options_menu.addAction(tr("btn_repair_drift") if self._current_mode == "lyrics" else tr("btn_extract_softsub"))
+        act.setToolTip(tr("btn_repair_drift_tip") if self._current_mode == "lyrics" else tr("btn_extract_softsub_tip"))
         act.triggered.connect(
             lambda: self.start_batch(repair_only=True, generate_only=False)
             if self._current_mode == "lyrics"

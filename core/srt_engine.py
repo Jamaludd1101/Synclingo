@@ -1019,8 +1019,39 @@ def strip_existing_bilingual_source(text: str, target_lang: str = "id", is_ass: 
     """
     sep = (chr(92) + "N") if is_ass else "\n"
     parts = text.split(sep)
-    if len(parts) != 2:
+    if len(parts) < 2:
         return text
+
+    # Baris terjemahan hasil wrap dapat menghasilkan lebih dari dua bagian:
+    # sumber\\Nterjemahan-baris-1\\Nterjemahan-baris-2.
+    # Cari suffix target yang dibungkus tanda (...) atau dikenali sebagai bahasa target,
+    # lalu buang seluruh bagian sumber beserta baris sumber tambahan yang ikut terbungkus.
+    if len(parts) > 2:
+        for target_start in range(1, len(parts)):
+            suffix = sep.join(parts[target_start:])
+            suffix_plain = _BOTH_TAG_RE.sub("", suffix).strip()
+            prefix_plain = sep.join(_BOTH_TAG_RE.sub("", p).strip() for p in parts[:target_start])
+
+            parenthesized = (
+                len(suffix_plain) >= 2
+                and suffix_plain.startswith("(")
+                and suffix_plain.endswith(")")
+            )
+            indonesian_suffix = (
+                target_lang.lower().startswith("id")
+                and _looks_like_target_indonesian(suffix_plain)
+            )
+            source_is_cjk = bool(_CJK_OR_HANGUL_RE.search(prefix_plain))
+            suffix_is_cjk = bool(_CJK_OR_HANGUL_RE.search(suffix_plain))
+
+            if (parenthesized and (source_is_cjk or indonesian_suffix or not suffix_is_cjk)) or (
+                indonesian_suffix and not _looks_like_target_indonesian(prefix_plain)
+            ):
+                cleaned = suffix.strip()
+                if cleaned.startswith("(") and cleaned.endswith(")"):
+                    cleaned = cleaned[1:-1].strip()
+                return cleaned
+
     p1, p2 = parts[0].strip(), parts[1].strip()
     if not p1 or not p2:
         return text

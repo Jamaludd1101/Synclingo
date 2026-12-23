@@ -37,8 +37,10 @@ echo "[INFO] Mem-build bundle --onedir ke dist/SyncLingo..."
     --collect-submodules core \
     --collect-submodules ui \
     --collect-submodules workers \
+    --collect-submodules faster_whisper \
     --collect-submodules whisper \
     --collect-submodules stable_whisper \
+    --collect-data faster_whisper \
     --collect-data whisper \
     --collect-data stable_whisper \
     --exclude-module pytest \

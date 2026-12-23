@@ -271,6 +271,11 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "tgl_target_only_tip": "Mengganti teks sumber dengan terjemahan target secara in-place setelah Auto-Backup otomatis.",
         "hint_target_only": "Hapus Bahasa Asli (Target Saja): mengganti teks sumber semua bahasa dengan terjemahan target secara in-place (Auto-Backup aktif).",
         "summary_fallback_lines": "Baris fallback (API): {count}",
+        "opt_sec_lang": "Bahasa & Terjemahan",
+        "opt_sec_sync": "Kualitas & Sinkronisasi",
+        "opt_sec_safety": "Keamanan File & Aksi",
+        "opt_src_label": "Bahasa Sumber",
+        "opt_api_label": "Provider API",
     },
     "en": {
         # General & Header
@@ -529,6 +534,11 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "tgl_target_only_tip": "Replaces source text with target translation in-place after creating an automatic backup.",
         "hint_target_only": "Remove Source Language (Target Only): replaces source text in any language with target translation in-place (Auto-Backup active).",
         "summary_fallback_lines": "Fallback lines (API): {count}",
+        "opt_sec_lang": "Language & Translation",
+        "opt_sec_sync": "Quality & Sync",
+        "opt_sec_safety": "File Safety & Actions",
+        "opt_src_label": "Source Language",
+        "opt_api_label": "API Provider",
     },
 }
 

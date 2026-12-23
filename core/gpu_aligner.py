@@ -58,25 +58,41 @@ faster_whisper_cls = None
 
 
 def _patch_pyav_metadata_errors() -> None:
-    """Adapts PyAV 19+, whose av.open no longer accepts metadata_errors, to faster-whisper 1.2.x."""
+    """Adapts PyAV 19+, whose av.open/av.container.open no longer accept metadata_errors, to faster-whisper 1.2.x."""
+    import sys
+
+    def _wrap_open(target_obj, attr_name: str = "open") -> None:
+        if target_obj is None or not hasattr(target_obj, attr_name):
+            return
+        cur = getattr(target_obj, attr_name)
+        if getattr(cur, "_synclingo_compat_open", False):
+            return
+        orig = cur
+
+        def compat_open(file, mode="r", **kwargs):
+            kwargs.pop("metadata_errors", None)
+            return orig(file, mode=mode, **kwargs)
+
+        setattr(compat_open, "_synclingo_compat_open", True)
+        try:
+            setattr(target_obj, attr_name, compat_open)
+        except Exception:
+            pass
+
     try:
         import av
+        _wrap_open(av, "open")
+        _wrap_open(getattr(av, "container", None), "open")
+        av._synclingo_metadata_errors_patched = True
     except Exception:
-        return
+        pass
 
-    original_open = getattr(av, "_synclingo_original_open", None)
-    if original_open is None:
-        original_open = av.open
-        setattr(av, "_synclingo_original_open", original_open)
-    if getattr(av, "_synclingo_metadata_errors_patched", False):
-        return
-
-    def compat_open(file, mode="r", **kwargs):
-        kwargs.pop("metadata_errors", None)
-        return original_open(file, mode=mode, **kwargs)
-
-    av.open = compat_open
-    av._synclingo_metadata_errors_patched = True
+    fw_audio = sys.modules.get("faster_whisper.audio")
+    if fw_audio is not None:
+        fw_av = getattr(fw_audio, "av", None)
+        if fw_av is not None:
+            _wrap_open(fw_av, "open")
+            _wrap_open(getattr(fw_av, "container", None), "open")
 
 KATA_KHAS_ID = {
     "yang", "dan", "aku", "kamu", "kau", "tidak", "tak", "ini", "itu",
@@ -699,7 +715,8 @@ class GPUForcedAligner:
                 with wave.open(tmp_wav, "rb") as wf:
                     raw = wf.readframes(wf.getnframes())
                 return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-        except Exception:
+        except Exception as exc:
+            self._log(f"[AUDIO] Gagal membaca WAV sementara ({os.path.basename(media_path)}): {exc}")
             return None
         finally:
             tmp_ctx.cleanup()
@@ -718,6 +735,20 @@ class GPUForcedAligner:
         """Menjalankan satu kali inferensi transkripsi dengan anti-halusinasi & VAD opsional."""
         language = normalize_whisper_lang(language)
         if self._backend == "faster_whisper":
+            if vad_enabled:
+                try:
+                    from faster_whisper.utils import get_assets_path
+
+                    vad_asset = os.path.join(get_assets_path(), "silero_vad_v6.onnx")
+                    if not os.path.isfile(vad_asset):
+                        self._log(
+                            f"[VAD] Aset Silero tidak ditemukan: {vad_asset}. Melanjutkan transkripsi tanpa VAD."
+                        )
+                        vad_enabled = False
+                except Exception as exc:
+                    self._log(f"[VAD] Tidak dapat memverifikasi aset Silero ({exc}). Melanjutkan tanpa VAD.")
+                    vad_enabled = False
+
             fw_kwargs = {
                 "language": language,
                 "word_timestamps": True,
@@ -747,8 +778,10 @@ class GPUForcedAligner:
                         "min_speech_duration_ms": 150,
                         "min_silence_duration_ms": 300,
                     }
+            _patch_pyav_metadata_errors()
             fw_input = self._load_audio_as_float32(media_path)
             if fw_input is None:
+                self._log(f"[AUDIO] Fallback ke jalur decoder bawaan untuk {os.path.basename(media_path)}")
                 fw_input = media_path
             seg_gen, _info = self._model.transcribe(fw_input, **fw_kwargs)
             results: List[Dict] = []
@@ -966,13 +999,13 @@ class GPUForcedAligner:
                         except Exception as exc:
                             if self._backend == "faster_whisper" and _is_missing_cuda_lib_error(exc):
                                 self._log(
-                                    f"[CUDA LIB] {exc}. Beralih otomatis ke faster-whisper CPU..."
+                                    f"[CUDA LIB] {exc}. Beralih otomatis ke backend stable-ts di {device.upper()}..."
                                 )
                                 self.unload_model()
                                 self.ensure_model_loaded(
                                     model_name=model_name,
-                                    device="cpu",
-                                    prefer_faster=True,
+                                    device=device,
+                                    prefer_faster=False,
                                     stop_check=stop_check,
                                 )
                                 chunk_segs = self._run_transcribe_once(
