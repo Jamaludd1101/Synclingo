@@ -65,7 +65,9 @@ def test_word_timestamp_profiles():
 
 def test_translation_format_profiles():
     bilingual_lengkap = format_baris_terjemahan("Hello", 10.0, "bilingual_lengkap")
-    assert bilingual_lengkap.endswith("<00:10.01>\u200b")
+    assert bilingual_lengkap == "(Hello)"
+    assert "<" not in bilingual_lengkap
+    assert "\u200b" not in bilingual_lengkap
 
     lrc_standar = format_baris_terjemahan("Hello", 10.0, "lrc_standar")
     karaoke = format_baris_terjemahan("Hello", 10.0, "karaoke_bersih")

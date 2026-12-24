@@ -735,6 +735,7 @@ class LivePreviewPanel(QFrame):
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    env=clean_external_process_env(),
                 )
                 used_player = True
             except Exception:

@@ -154,6 +154,7 @@ def get_gpu_hardware_info_fast() -> Tuple[bool, str]:
                 capture_output=True,
                 text=True,
                 timeout=1.5,
+                env=clean_external_process_env(),
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 line = proc.stdout.strip().splitlines()[0]
@@ -681,10 +682,13 @@ class GPUForcedAligner:
         header_count = len(lrc_lines)
         lrc_lines.append(f"{TAG_MARKER_GPU}\n")
         last_end: Optional[float] = None
+        last_written_line_ts: Optional[float] = None
         previous_word_time: Optional[float] = None
         for seg in segments:
             start = seg["start"]
             text = seg["text"].strip()
+            if profile == "lrc_standar":
+                text = WORD_TS_PATTERN.sub("", text).replace("\u200b", "").strip()
             if not text:
                 continue
             words = seg.get("words") or []
@@ -714,11 +718,11 @@ class GPUForcedAligner:
                 if parts:
                     text = " ".join(parts)
             lrc_lines.append(f"{format_baris_ts(start)} {text}\n")
+            last_written_line_ts = float(start)
         if len(lrc_lines) <= header_count + 1:
             return ""
         if profile != "lrc_standar" and keep_closing_blank and last_end is not None:
-            previous_line = parse_detik(format_baris_ts(max(0.0, last_end - 0.30)))
-            lrc_lines.append(f"{format_closing_timestamp(last_end + 0.30, previous_line)} \n")
+            lrc_lines.append(f"{format_closing_timestamp(last_end + 0.30, last_written_line_ts)} \n")
         return "".join(lrc_lines)
 
     def _load_audio_as_float32(self, media_path: str) -> "Optional[object]":
@@ -842,14 +846,21 @@ class GPUForcedAligner:
                 gc.collect()
             return results
 
-        # stable-ts backend: ekstrak ke WAV sementara agar tidak memakai ffmpeg stdout pipe (Broken pipe)
+        # stable-ts backend: decode ke float32 numpy array 16kHz mono via ffmpeg ber-env bersih
+        # agar stable-ts / whisper tidak memanggil ffmpeg internal dengan LD_LIBRARY_PATH bundel
         tmp_wav_ctx = None
-        src_for_st = media_path
-        if not media_path.lower().endswith(".wav") and shutil.which("ffmpeg"):
-            tmp_wav_ctx = tempfile.TemporaryDirectory(prefix="synclingo_st_wav_")
-            wav_candidate = os.path.join(tmp_wav_ctx.name, "input_16k.wav")
-            if self._extract_audio_chunk(media_path, wav_candidate, 0.0, 14400.0, 0):
-                src_for_st = wav_candidate
+        src_for_st = self._load_audio_as_float32(media_path)
+        if src_for_st is None:
+            if self.last_audio_error:
+                raise RuntimeError(
+                    f"{self.last_audio_error}: {os.path.basename(media_path)}"
+                )
+            src_for_st = media_path
+            if not media_path.lower().endswith(".wav") and shutil.which("ffmpeg"):
+                tmp_wav_ctx = tempfile.TemporaryDirectory(prefix="synclingo_st_wav_")
+                wav_candidate = os.path.join(tmp_wav_ctx.name, "input_16k.wav")
+                if self._extract_audio_chunk(media_path, wav_candidate, 0.0, 14400.0, 0):
+                    src_for_st = wav_candidate
         try:
             kwargs = {
                 "language": language,
@@ -1379,19 +1390,20 @@ class GPUForcedAligner:
                             raw_pcm = wf.readframes(wf.getnframes())
                         audio = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
                 if audio is None:
-                    audio = whisper.load_audio(audio_path)
+                    audio = self._load_audio_as_float32(audio_path)
+                if audio is not None:
                     if len(audio) > 16000 * 50:
                         mulai = 16000 * 25
                         audio = audio[mulai : mulai + 16000 * 30]
-                audio = whisper.pad_or_trim(audio)
-                mel = whisper.log_mel_spectrogram(
-                    audio, n_mels=self._model.dims.n_mels
-                ).to(self._model.device)
-                with self._inference_ctx():
-                    _, probs = self._model.detect_language(mel)
-                bahasa_terdeteksi = max(probs, key=probs.get)
-                if bahasa_terdeteksi:
-                    return bahasa_terdeteksi
+                    audio = whisper.pad_or_trim(audio)
+                    mel = whisper.log_mel_spectrogram(
+                        audio, n_mels=self._model.dims.n_mels
+                    ).to(self._model.device)
+                    with self._inference_ctx():
+                        _, probs = self._model.detect_language(mel)
+                    bahasa_terdeteksi = max(probs, key=probs.get)
+                    if bahasa_terdeteksi:
+                        return bahasa_terdeteksi
             except Exception:
                 pass
             finally:
@@ -1579,19 +1591,22 @@ class GPUForcedAligner:
                 else "\n".join(teks_untuk_align)
             )
 
+            align_audio = self._load_audio_as_float32(audio_path)
+            if align_audio is None:
+                if self.last_audio_error:
+                    raise RuntimeError(
+                        f"{self.last_audio_error}: {os.path.basename(audio_path)}"
+                    )
+                align_audio = audio_path
             try:
-                with tempfile.TemporaryDirectory(prefix="synclingo_align_") as align_dir:
-                    align_input = os.path.join(align_dir, "alignment.wav")
-                    if not self._extract_audio_chunk(audio_path, align_input, 0.0, 14400.0, 0):
-                        align_input = audio_path
-                    with self._inference_ctx():
-                        hasil_align = self._model.align(
-                            align_input,
-                            payload_teks,
-                            language=kode_bahasa,
-                            regroup=False,
-                            verbose=False,
-                        )
+                with self._inference_ctx():
+                    hasil_align = self._model.align(
+                        align_audio,
+                        payload_teks,
+                        language=kode_bahasa,
+                        regroup=False,
+                        verbose=False,
+                    )
             except Exception as exc:
                 if not (self._loaded_device == "cuda" and _is_cuda_oom(exc)):
                     raise
@@ -1600,12 +1615,17 @@ class GPUForcedAligner:
                 self.ensure_model_loaded(model_name=model_name, device="cpu", prefer_faster=False)
                 with self._inference_ctx():
                     hasil_align = self._model.align(
-                        audio_path,
+                        align_audio,
                         payload_teks,
                         language=kode_bahasa,
                         regroup=False,
                         verbose=False,
                     )
+            finally:
+                try:
+                    del align_audio
+                except Exception:
+                    pass
 
             if stop_check and stop_check():
                 self._log(f"[HENTI AMAN] {nama} dibatalkan sebelum penulisan.")

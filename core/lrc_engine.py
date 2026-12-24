@@ -4,7 +4,7 @@ Pemroses Enhanced LRC untuk pemutar musik Fooyin:
 - Perhitungan median kecepatan vokal (rentang 16.0 - 30.0 kar/detik)
 - Penyisipan timestamp per kata <mm:ss.xx> dengan kompensasi maju -0.06 detik
 - Penutup timestamp di akhir kata terakhir & baris kosong penutup di akhir lagu
-- Format baris terjemahan: [mm:ss.xx] (Teks terjemahan)<t_start+0.01>\u200b
+- Format baris terjemahan: [mm:ss.xx] (Teks terjemahan) tanpa tag waktu tambahan atau \u200b
 - Pemindaian rekursif folder musik termasuk deteksi file audio tanpa .lrc
 """
 
@@ -192,16 +192,15 @@ def format_baris_terjemahan(
     profile: LRCProfile = "bilingual_lengkap",
 ) -> str:
     """
-    Membungkus terjemahan dalam kurung (...) dan menambahkan <t_start+0.01>\u200b
-    agar Fooyin tidak menebalkan kata terakhir terjemahan.
+    Membungkus terjemahan dalam kurung (...) bersih tanpa tag <mm:ss.xx> maupun \u200b
+    agar Fooyin merendernya dengan LineFont (16pt) yang seragam dengan lirik utama.
     """
+    del t_start, profile
     bersih = WORD_TS_PATTERN.sub("", teks).replace("\u200b", "").strip()
     if not bersih:
         return ""
     if not (bersih.startswith("(") and bersih.endswith(")")):
         bersih = f"({bersih})"
-    if normalisasi_profil_lrc(profile) == "bilingual_lengkap" and t_start is not None:
-        return f"{bersih}{format_kata_ts(t_start + 0.01)}\u200b"
     return bersih
 
 
@@ -218,17 +217,21 @@ def sudah_bilingual(lines: List[str]) -> bool:
     if len(ts_list) > 0 and duplikat >= max(3, len(ts_list) // 4):
         return True
 
-    for (t_curr, text_curr), (t_next, text_next) in zip(parsed, parsed[1:]):
+    pasangan_offset = 0
+    for (t_curr, _text_curr), (t_next, text_next) in zip(parsed, parsed[1:]):
         if t_curr is None or t_next is None:
             continue
         clean_next = WORD_TS_PATTERN.sub("", text_next).replace("\u200b", "").strip()
         if (
             clean_next.startswith("(")
             and clean_next.endswith(")")
+            and len(clean_next) > 2
             and 0.0 <= t_next - t_curr <= 0.05
         ):
-            return True
-    return False
+            pasangan_offset += 1
+    if len(parsed) <= 2:
+        return pasangan_offset >= 1
+    return pasangan_offset >= max(2, len(parsed) // 4)
 
 
 def format_closing_timestamp(candidate: float, previous: Optional[float] = None) -> str:
