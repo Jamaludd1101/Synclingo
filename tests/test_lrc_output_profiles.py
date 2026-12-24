@@ -50,7 +50,7 @@ def test_bilingual_detection_keeps_duplicate_timestamp_legacy():
 
 def test_word_timestamp_profiles():
     bilingual_lengkap = sisipkan_timestamp_kata("One two", 10.0, 12.0, profile="bilingual_lengkap")
-    assert bilingual_lengkap.startswith("<00:09.94>")
+    assert bilingual_lengkap.startswith("<00:10.00>")
     assert "<00:" in bilingual_lengkap
     assert bilingual_lengkap.endswith(">")
 
@@ -92,11 +92,12 @@ def test_gpu_segment_profiles_have_no_forbidden_tags(tmp_path):
     )
     assert "<" not in standard
     assert "\u200b" not in standard
-    assert not any(line.strip().endswith(" ") for line in standard.splitlines() if line.startswith("["))
+    assert not any(line.endswith(" ") for line in standard.splitlines())
 
     karaoke = aligner._format_segments(
         segments, "lrc", profile="karaoke_bersih", keep_closing_blank=True
     )
     assert "\u200b" not in karaoke
     assert "<" in karaoke
-    assert "[00:12.30] " in karaoke
+    assert "[00:12.30]" in karaoke
+    assert "[00:12.30] " not in karaoke

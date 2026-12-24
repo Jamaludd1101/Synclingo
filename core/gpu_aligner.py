@@ -722,7 +722,7 @@ class GPUForcedAligner:
         if len(lrc_lines) <= header_count + 1:
             return ""
         if profile != "lrc_standar" and keep_closing_blank and last_end is not None:
-            lrc_lines.append(f"{format_closing_timestamp(last_end + 0.30, last_written_line_ts)} \n")
+            lrc_lines.append(f"{format_closing_timestamp(last_end + 0.30, last_written_line_ts)}\n")
         return "".join(lrc_lines)
 
     def _load_audio_as_float32(self, media_path: str) -> "Optional[object]":
@@ -1740,11 +1740,7 @@ class GPUForcedAligner:
                     )
                     baru.append(f"{ts_orig} {teks_fallback}\n")
                     if enable_bilingual and terjemahan:
-                        translation_ts = (
-                            format_baris_ts(t_orig + 0.01)
-                            if profile in ("lrc_standar", "karaoke_bersih")
-                            else ts_orig
-                        )
+                        translation_ts = ts_orig
                         baru.append(
                             f"{translation_ts} {format_baris_terjemahan(terjemahan, t_orig, profile)}\n"
                         )
@@ -1755,6 +1751,7 @@ class GPUForcedAligner:
                 previous_word_time: Optional[float] = None
                 for idx_k, (w_start, w_end, k_teks) in enumerate(daftar_kata):
                     if w_start is not None:
+                        w_start = max(w_start, t_baris)
                         if profile == "karaoke_bersih" and previous_word_time is not None:
                             w_start = max(w_start, previous_word_time + 0.02)
                         if idx_k == len(daftar_kata) - 1 and w_end is not None:
@@ -1776,11 +1773,7 @@ class GPUForcedAligner:
 
                 baru.append(f"{ts_baris} {' '.join(potongan)}\n")
                 if enable_bilingual and terjemahan:
-                    translation_ts = (
-                        format_baris_ts(t_baris + 0.01)
-                        if profile in ("lrc_standar", "karaoke_bersih")
-                        else ts_baris
-                    )
+                    translation_ts = ts_baris
                     baru.append(
                         f"{translation_ts} {format_baris_terjemahan(terjemahan, t_baris, profile)}\n"
                     )
@@ -1792,7 +1785,7 @@ class GPUForcedAligner:
             ):
                 previous_line = parse_detik(format_baris_ts(max(0.0, waktu_selesai_terakhir - 0.30)))
                 baru.append(
-                    f"{format_closing_timestamp(waktu_selesai_terakhir + 0.30, previous_line)} \n"
+                    f"{format_closing_timestamp(waktu_selesai_terakhir + 0.30, previous_line)}\n"
                 )
 
             self.backup_manager.atomic_write_lines(

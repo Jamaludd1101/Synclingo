@@ -360,6 +360,26 @@ class BatchProcessWorker(QThread):
         target_only = bool(self.config.get("target_only", False))
         use_gpu_word_sync = bool(self.config.get("use_gpu_word_sync", True))
         force_realign = bool(self.config.get("force_realign", False))
+        enable_online_lyrics = bool(self.config.get("enable_online_lyrics", False))
+        lrclib_client = (
+            LRCLibClient(
+                negative_cache_path=DEFAULT_NEG_CACHE_PATH,
+                log_fn=self.log_emitted.emit,
+            )
+            if (enable_online_lyrics and mode == "lyrics")
+            else None
+        )
+        enable_online_subtitles = bool(self.config.get("enable_online_subtitles", False))
+        opensubtitles_api_key = str(self.config.get("opensubtitles_api_key", "") or "").strip()
+        opensubtitles_client = (
+            OpenSubtitlesClient(
+                api_key=opensubtitles_api_key,
+                negative_cache_path=DEFAULT_OS_NEG_CACHE_PATH,
+                log_fn=self.log_emitted.emit,
+            )
+            if (enable_online_subtitles and mode == "movie")
+            else None
+        )
         extract_embedded = bool(self.config.get("extract_embedded", True))
         max_chars_per_line = int(self.config.get("max_chars_per_line", 42))
         audio_track_index = int(self.config.get("audio_track_index", 0) or 0)
@@ -511,6 +531,124 @@ class BatchProcessWorker(QThread):
                                         create_backup=auto_backup,
                                         stop_check=self.is_stop_requested,
                                     )
+
+                            # Prioritas online (LRCLIB) bila diaktifkan & belum ada lirik tertanam
+                            if (
+                                mode == "lyrics"
+                                and out_fmt == "lrc"
+                                and not generated
+                                and lrclib_client is not None
+                                and not self.is_stop_requested()
+                            ):
+                                self.log_emitted.emit(
+                                    f"[LRCLIB] Mencari lirik online: {os.path.basename(media_path)}..."
+                                )
+                                lrclib_match = lrclib_client.fetch_for_audio(
+                                    audio_path=media_path,
+                                    stop_check=self.is_stop_requested,
+                                )
+                                if lrclib_match is not None:
+                                    if lrclib_match.kind == "synced":
+                                        saved_lrc = lrclib_client.save_synced_match(
+                                            audio_path=media_path,
+                                            match=lrclib_match,
+                                            backup_manager=active_backup_mgr,
+                                            base_folder=base_folder,
+                                            create_backup=auto_backup,
+                                            output_path=out_path,
+                                        )
+                                        if saved_lrc:
+                                            self.log_emitted.emit(
+                                                f"[LRCLIB OK] {os.path.basename(media_path)} -> {lrclib_match.artist_name} - {lrclib_match.track_name} ({lrclib_match.source})"
+                                            )
+                                            if use_gpu_word_sync:
+                                                self.log_emitted.emit(
+                                                    f"[LRCLIB -> ALIGN] Menyelaraskan kata & terjemahan: {os.path.basename(saved_lrc)}..."
+                                                )
+                                                self.gpu_aligner.align_lrc_file(
+                                                    lrc_path=saved_lrc,
+                                                    base_folder=base_folder,
+                                                    model_name=assigned_model or whisper_model,
+                                                    device=device,
+                                                    source_lang=source_lang,
+                                                    target_lang=target_lang,
+                                                    enable_bilingual=enable_bilingual,
+                                                    force=True,
+                                                    create_backup=False,
+                                                    stop_check=self.is_stop_requested,
+                                                )
+                                            elif enable_bilingual or target_only:
+                                                self.log_emitted.emit(
+                                                    f"[LRCLIB -> TERJEMAH] Menerjemahkan lirik: {os.path.basename(saved_lrc)}..."
+                                                )
+                                                self.lrc_engine.process_file(
+                                                    lrc_path=saved_lrc,
+                                                    base_folder=base_folder,
+                                                    enable_bilingual=enable_bilingual,
+                                                    target_only=target_only,
+                                                    enable_word_sync=False,
+                                                    source_lang=source_lang,
+                                                    target_lang=target_lang,
+                                                    create_backup=False,
+                                                    stop_check=self.is_stop_requested,
+                                                )
+                                            generated = saved_lrc
+                                    elif lrclib_match.kind == "plain" and lrclib_match.plain_lyrics.strip():
+                                        self.log_emitted.emit(
+                                            f"[LRCLIB PLAIN -> ALIGN] {os.path.basename(media_path)}: menjalankan forced alignment stable-ts..."
+                                        )
+                                        generated = self.gpu_aligner.align_embedded_lyrics(
+                                            media_path=media_path,
+                                            embedded_text=lrclib_match.plain_lyrics,
+                                            base_folder=base_folder,
+                                            model_name=assigned_model or whisper_model,
+                                            device=device,
+                                            source_lang=source_lang,
+                                            target_lang=target_lang,
+                                            enable_bilingual=enable_bilingual,
+                                            create_backup=auto_backup,
+                                            stop_check=self.is_stop_requested,
+                                        )
+
+                            # Prioritas online (OpenSubtitles) untuk video bila diaktifkan & belum ada subtitle
+                            if (
+                                mode == "movie"
+                                and out_fmt in ("srt", "ass")
+                                and not generated
+                                and opensubtitles_client is not None
+                                and not self.is_stop_requested()
+                            ):
+                                self.log_emitted.emit(
+                                    f"[OPENSUBTITLES] Mencari subtitle online: {os.path.basename(media_path)}..."
+                                )
+                                os_langs = "id,en" if target_lang == "id" else f"{target_lang},en"
+                                saved_sub = opensubtitles_client.fetch_and_save_for_video(
+                                    video_path=media_path,
+                                    output_path=out_path,
+                                    backup_manager=active_backup_mgr,
+                                    base_folder=base_folder,
+                                    languages=os_langs,
+                                    create_backup=auto_backup,
+                                    stop_check=self.is_stop_requested,
+                                )
+                                if saved_sub:
+                                    if enable_bilingual or target_only:
+                                        self.log_emitted.emit(
+                                            f"[OPENSUBTITLES -> TERJEMAH] Memproses subtitle: {os.path.basename(saved_sub)}..."
+                                        )
+                                        self.srt_engine.process_item(
+                                            item_path=saved_sub,
+                                            base_folder=base_folder,
+                                            enable_bilingual=enable_bilingual,
+                                            target_only=target_only,
+                                            extract_embedded=False,
+                                            max_chars_per_line=max_chars_per_line,
+                                            source_lang=source_lang,
+                                            target_lang=target_lang,
+                                            create_backup=False,
+                                            stop_check=self.is_stop_requested,
+                                        )
+                                    generated = saved_sub
 
                             # Jalur transkripsi murni bila file teks belum ada & tanpa lirik tertanam
                             is_manual_instr_retry = bool(generate_only and item.get("status") == "Instrumental")

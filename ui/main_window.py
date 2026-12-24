@@ -489,6 +489,11 @@ class SyncLingoMainWindow(QMainWindow):
         self.toggle_force_realign = ToggleSwitch("", False, "#F6B93B")
         self.toggle_force_realign.installEventFilter(self)
         ly_lrc_cfg.addWidget(self.toggle_force_realign)
+        self.toggle_online_lyrics = ToggleSwitch("", False, "#4ECDC4")
+        self.toggle_online_lyrics.setVisible(False)
+        self.toggle_online_subtitles = ToggleSwitch("", False, "#4ECDC4")
+        self.toggle_online_subtitles.setVisible(False)
+        self._opensubtitles_api_key = ""
         self.dynamic_config_stack.addWidget(page_lyrics_cfg)
 
         page_movie_cfg = QWidget()
@@ -683,7 +688,14 @@ class SyncLingoMainWindow(QMainWindow):
         self.log_toggle_btn.setCheckable(True)
         self.log_toggle_btn.setChecked(False)
         self.log_toggle_btn.clicked.connect(self._toggle_log_panel)
+        self.lbl_online_status = QLabel()
+        self.lbl_online_status.setObjectName("OnlineStatusBadge")
+        self.lbl_online_status.setContentsMargins(6, 0, 6, 0)
+        self.statusBar().addPermanentWidget(self.lbl_online_status)
         self.statusBar().addPermanentWidget(self.log_toggle_btn)
+        self.toggle_online_lyrics.toggled.connect(self._update_online_status_badge)
+        self.toggle_online_subtitles.toggled.connect(self._update_online_status_badge)
+        self._update_online_status_badge()
         return workspace
 
     def eventFilter(self, obj, event):
@@ -902,6 +914,10 @@ class SyncLingoMainWindow(QMainWindow):
         self.lbl_avg_tempo.setToolTip(tr("tempo_tip"))
         self.toggle_force_realign.setText(tr("tgl_force_realign"))
         self.toggle_force_realign.setToolTip(tr("tgl_force_realign_tip"))
+        self.toggle_online_lyrics.setText(tr("tgl_online_lyrics"))
+        self.toggle_online_lyrics.setToolTip(tr("tgl_online_lyrics_tip"))
+        self.toggle_online_subtitles.setText(tr("tgl_online_subtitles"))
+        self.toggle_online_subtitles.setToolTip(tr("tgl_online_subtitles_tip"))
         self.toggle_extract_sub.setText(tr("tgl_extract_sub"))
         self.toggle_extract_sub.setToolTip(tr("tgl_extract_sub_tip"))
         self.lbl_audio_track.setText(tr("lbl_audio_track"))
@@ -1112,6 +1128,9 @@ class SyncLingoMainWindow(QMainWindow):
             "api": self.combo_api_priority.currentIndex(),
             "gpu_sync": self.toggle_gpu_word_sync.isChecked(),
             "force": self.toggle_force_realign.isChecked(),
+            "online_lyrics": self.toggle_online_lyrics.isChecked(),
+            "online_subtitles": self.toggle_online_subtitles.isChecked(),
+            "opensubtitles_api_key": self._opensubtitles_api_key,
             "extract": self.toggle_extract_sub.isChecked(),
             "max_chars": self.spin_max_chars.value(),
             "auto_backup": self.toggle_auto_backup.isChecked(),
@@ -1128,6 +1147,10 @@ class SyncLingoMainWindow(QMainWindow):
         self.combo_api_priority.setCurrentIndex(int(options.get("api", 0)))
         self.toggle_gpu_word_sync.setChecked(bool(options.get("gpu_sync", True)))
         self.toggle_force_realign.setChecked(bool(options.get("force", False)))
+        self.toggle_online_lyrics.setChecked(bool(options.get("online_lyrics", False)))
+        self.toggle_online_subtitles.setChecked(bool(options.get("online_subtitles", False)))
+        self._update_online_status_badge()
+        self._opensubtitles_api_key = str(options.get("opensubtitles_api_key", "") or "").strip()
         self.toggle_extract_sub.setChecked(bool(options.get("extract", True)))
         self.spin_max_chars.setValue(int(options.get("max_chars", 42)))
         self.toggle_auto_backup.setChecked(bool(options.get("auto_backup", True)))
@@ -1176,6 +1199,7 @@ class SyncLingoMainWindow(QMainWindow):
         self._current_mode = mode
         is_lyrics = mode == "lyrics"
         self._restore_mode_options(self._lyrics_options if is_lyrics else self._movie_options)
+        self._update_online_status_badge()
 
         self.btn_tab_lyrics.setChecked(is_lyrics)
         self.btn_tab_movie.setChecked(not is_lyrics)
@@ -1504,12 +1528,29 @@ class SyncLingoMainWindow(QMainWindow):
             act.setCheckable(True)
             act.setChecked(self.toggle_force_realign.isChecked())
             act.toggled.connect(self.toggle_force_realign.setChecked)
+
+            act = self.options_menu.addAction(tr("tgl_online_lyrics"))
+            act.setToolTip(tr("tgl_online_lyrics_tip"))
+            act.setCheckable(True)
+            act.setChecked(self.toggle_online_lyrics.isChecked())
+            act.toggled.connect(self.toggle_online_lyrics.setChecked)
         else:
             act = self.options_menu.addAction(tr("tgl_extract_sub"))
             act.setToolTip(tr("tgl_extract_sub_tip"))
             act.setCheckable(True)
             act.setChecked(self.toggle_extract_sub.isChecked())
             act.toggled.connect(self.toggle_extract_sub.setChecked)
+
+            os_label = (
+                tr("tgl_online_subtitles")
+                if self._has_opensubtitles_key()
+                else tr("tgl_online_subtitles_need_key")
+            )
+            act = self.options_menu.addAction(os_label)
+            act.setToolTip(tr("tgl_online_subtitles_tip"))
+            act.setCheckable(True)
+            act.setChecked(self.toggle_online_subtitles.isChecked())
+            act.toggled.connect(self._on_online_subtitles_menu_toggled)
 
             track_menu = self.options_menu.addMenu(tr("lbl_audio_track"))
             for i in range(self.combo_audio_track.count()):
@@ -1742,6 +1783,9 @@ class SyncLingoMainWindow(QMainWindow):
             "target_only": self.toggle_target_only.isChecked(),
             "use_gpu_word_sync": self.toggle_gpu_word_sync.isChecked(),
             "force_realign": self.toggle_force_realign.isChecked(),
+            "enable_online_lyrics": self.toggle_online_lyrics.isChecked(),
+            "enable_online_subtitles": self.toggle_online_subtitles.isChecked(),
+            "opensubtitles_api_key": self._opensubtitles_api_key,
             "auto_backup": self.toggle_auto_backup.isChecked(),
             "extract_embedded": self.toggle_extract_sub.isChecked(),
             "max_chars_per_line": self.spin_max_chars.value(),
@@ -1898,7 +1942,47 @@ class SyncLingoMainWindow(QMainWindow):
         dlg = CacheViewerDialog(self.translator, parent=self)
         dlg.exec()
 
-    def open_settings_dialog(self) -> None:
+    def _has_opensubtitles_key(self) -> bool:
+        return bool(
+            (self._opensubtitles_api_key or "").strip()
+            or os.environ.get("OPENSUBTITLES_API_KEY", "").strip()
+        )
+
+    def _update_online_status_badge(self) -> None:
+        if not hasattr(self, "lbl_online_status"):
+            return
+        if self._current_mode == "lyrics":
+            if self.toggle_online_lyrics.isChecked():
+                label, color = "LRCLIB: ON", "#4ECDC4"
+            else:
+                label, color = "Offline", "#7F8C8D"
+        else:
+            if self.toggle_online_subtitles.isChecked():
+                if self._has_opensubtitles_key():
+                    label, color = "OpenSubtitles: ON", "#4ECDC4"
+                else:
+                    label, color = "OpenSubtitles: NO KEY", "#F6B93B"
+            else:
+                label, color = "Offline", "#7F8C8D"
+        self.lbl_online_status.setText(label)
+        self.lbl_online_status.setStyleSheet(
+            f"font-size: 11px; font-weight: 600; color: {color}; padding: 1px 6px;"
+        )
+
+    def _on_online_subtitles_menu_toggled(self, checked: bool) -> None:
+        self.toggle_online_subtitles.setChecked(checked)
+        if checked and not self._has_opensubtitles_key():
+            msg = QMessageBox(self)
+            msg.setIcon(QMessageBox.Icon.Information)
+            msg.setWindowTitle(tr("dlg_os_key_title"))
+            msg.setText(tr("dlg_os_key_body"))
+            btn_open = msg.addButton(tr("dlg_os_key_open_settings"), QMessageBox.ButtonRole.AcceptRole)
+            msg.addButton(tr("dlg_os_key_later"), QMessageBox.ButtonRole.RejectRole)
+            msg.exec()
+            if msg.clickedButton() is btn_open:
+                self.open_settings_dialog(focus_opensubtitles_key=True)
+
+    def open_settings_dialog(self, focus_opensubtitles_key: bool = False) -> None:
         dlg = SettingsDialog(
             self.translator,
             self.gpu_aligner,
@@ -1906,6 +1990,8 @@ class SyncLingoMainWindow(QMainWindow):
             audio_player_cmd=self._audio_player_cmd,
             video_player_cmd=self._video_player_cmd,
             desktop_notifications=self._desktop_notifications,
+            opensubtitles_api_key=self._opensubtitles_api_key,
+            focus_opensubtitles_key=focus_opensubtitles_key,
             parent=self,
         )
         if dlg.exec():
@@ -1913,6 +1999,8 @@ class SyncLingoMainWindow(QMainWindow):
             self._audio_player_cmd = dlg.audio_player_cmd
             self._video_player_cmd = dlg.video_player_cmd
             self._desktop_notifications = dlg.desktop_notifications
+            self._opensubtitles_api_key = dlg.opensubtitles_api_key
+            self._update_online_status_badge()
             self._save_session_state()
             idx = self.combo_api_priority.findData(self.translator.preferred_provider)
             if idx >= 0:

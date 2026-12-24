@@ -1,3 +1,4 @@
+import os
 """
 Dialog utilitas antarmuka SyncLingo:
 1. BackupManagerDialog (Manajer Backup & pemulihan file asli)
@@ -290,6 +291,8 @@ class SettingsDialog(QDialog):
         audio_player_cmd: str = "default",
         video_player_cmd: str = "default",
         desktop_notifications: bool = True,
+        opensubtitles_api_key: str = "",
+        focus_opensubtitles_key: bool = False,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
@@ -299,9 +302,10 @@ class SettingsDialog(QDialog):
         self.audio_player_cmd = audio_player_cmd or "default"
         self.video_player_cmd = video_player_cmd or "default"
         self.desktop_notifications = bool(desktop_notifications)
+        self.opensubtitles_api_key = (opensubtitles_api_key or "").strip()
 
         self.setWindowTitle(tr("btn_settings").strip())
-        self.resize(620, 460)
+        self.resize(640, 560)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
@@ -348,6 +352,25 @@ class SettingsDialog(QDialog):
 
         self.input_email = QLineEdit(self.translator.email_mymemory)
         form_api.addRow("MyMemory Email:", self.input_email)
+
+        self.input_opensubtitles_key = QLineEdit(self.opensubtitles_api_key)
+        self.input_opensubtitles_key.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
+        self.input_opensubtitles_key.setPlaceholderText(tr("settings_os_key_placeholder"))
+        self.input_opensubtitles_key.setToolTip(tr("settings_os_key_tip"))
+        form_api.addRow(tr("settings_os_key_label"), self.input_opensubtitles_key)
+
+        self.lbl_os_key_status = QLabel()
+        self.lbl_os_key_status.setWordWrap(True)
+        self.lbl_os_key_status.setStyleSheet("font-size: 11px;")
+        form_api.addRow("", self.lbl_os_key_status)
+
+        lbl_os_link = QLabel(tr("settings_os_key_link"))
+        lbl_os_link.setOpenExternalLinks(True)
+        lbl_os_link.setStyleSheet("font-size: 11px; color: #9BA5B4;")
+        form_api.addRow("", lbl_os_link)
+
+        self.input_opensubtitles_key.textChanged.connect(self._update_os_key_status)
+        self._update_os_key_status(self.opensubtitles_api_key)
         api_layout.addLayout(form_api)
 
         self.status_table = QTableWidget(0, 3)
@@ -396,6 +419,8 @@ class SettingsDialog(QDialog):
         layout.addLayout(btn_row)
 
         self._refresh_provider_table()
+        if focus_opensubtitles_key:
+            self.input_opensubtitles_key.setFocus()
 
     def _refresh_provider_table(self) -> None:
         rows = self.translator.get_provider_statuses()
@@ -409,6 +434,18 @@ class SettingsDialog(QDialog):
             self.status_table.setItem(r, 1, st_item)
             self.status_table.setItem(r, 2, QTableWidgetItem(item["reason"]))
 
+    def _update_os_key_status(self, current_text: str) -> None:
+        key_val = (current_text or "").strip()
+        if key_val:
+            self.lbl_os_key_status.setText(tr("settings_os_key_status_saved"))
+            self.lbl_os_key_status.setStyleSheet("font-size: 11px; color: #1ABC9C;")
+        elif os.environ.get("OPENSUBTITLES_API_KEY", "").strip():
+            self.lbl_os_key_status.setText(tr("settings_os_key_status_env"))
+            self.lbl_os_key_status.setStyleSheet("font-size: 11px; color: #4ECDC4;")
+        else:
+            self.lbl_os_key_status.setText(tr("settings_os_key_status_empty"))
+            self.lbl_os_key_status.setStyleSheet("font-size: 11px; color: #F6B93B;")
+
     def _reset_breakers(self) -> None:
         self.translator.reset_cooldowns()
         self._refresh_provider_table()
@@ -418,6 +455,7 @@ class SettingsDialog(QDialog):
         self.aligner.drift_threshold = self.spin_drift.value()
         self.translator.set_preferred_provider(self.combo_provider.currentData())
         self.translator.email_mymemory = self.input_email.text().strip()
+        self.opensubtitles_api_key = self.input_opensubtitles_key.text().strip()
         self.audio_player_cmd = self.combo_audio_player.currentText().strip() or "default"
         self.video_player_cmd = self.combo_video_player.currentText().strip() or "default"
         self.desktop_notifications = self.chk_desktop_notif.isChecked()

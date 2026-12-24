@@ -2,7 +2,7 @@
 Pemroses Enhanced LRC untuk pemutar musik Fooyin:
 - Deteksi file yang sudah bilingual agar tidak terjadi duplikasi
 - Perhitungan median kecepatan vokal (rentang 16.0 - 30.0 kar/detik)
-- Penyisipan timestamp per kata <mm:ss.xx> dengan kompensasi maju -0.06 detik
+- Penyisipan timestamp per kata <mm:ss.xx> yang monotonik (w_start >= line_start)
 - Penutup timestamp di akhir kata terakhir & baris kosong penutup di akhir lagu
 - Format baris terjemahan: [mm:ss.xx] (Teks terjemahan) tanpa tag waktu tambahan atau \u200b
 - Pemindaian rekursif folder musik termasuk deteksi file audio tanpa .lrc
@@ -163,10 +163,8 @@ def sisipkan_timestamp_kata(
     )
     bobot = [max(1, len(re.sub(r"\W", "", k))) for k in kata_list]
     total_bobot = sum(bobot)
-    if profile_name == "karaoke_bersih":
-        waktu_sekarang = max(0.0, t_start)
-    else:
-        waktu_sekarang = max(0.0, t_start - 0.06) if t_start >= 0.06 else t_start
+    # Universal Enhanced LRC: selalu jaga w_start >= line_start
+    waktu_sekarang = max(0.0, t_start)
 
     hasil_kata: List[str] = []
     for idx, (kata, b) in enumerate(zip(kata_list, bobot)):
@@ -550,7 +548,7 @@ class LRCEngine:
                         changed = True
                 elif body.startswith("(") and body.endswith(")") and "\n" not in body:
                     body = body
-                output_lines.append(f"[{timestamp}] {body}")
+                output_lines.append(f"{timestamp} {body}")
 
             if changed:
                 self.backup_manager.atomic_write_lines(
@@ -664,11 +662,8 @@ class LRCEngine:
                 indo = peta_terjemahan.get(i, "").strip()
                 if indo and norm_banding(indo) != norm_banding(teks_bersih):
                     translation_text = format_baris_terjemahan(indo, t_start, profile)
-                    if profile in ("lrc_standar", "karaoke_bersih") and t_start is not None:
-                        translation_ts = format_baris_ts(t_start + 0.01)
-                    else:
-                        translation_ts = ts
-                    baru.append(f"{translation_ts} {translation_text}\n")
+                    # Timestamp awal kembar agar sorotan tidak berpindah 10ms ke baris terjemahan
+                    baru.append(f"{ts} {translation_text}\n")
 
             if is_last_line and t_start is not None:
                 dur = hitung_durasi_baris(
@@ -683,7 +678,7 @@ class LRCEngine:
             and t_akhir_terhitung is not None
         ):
             baru.append(
-                f"{format_closing_timestamp(t_akhir_terhitung, waktu_timestamp_sebelumnya)} \n"
+                f"{format_closing_timestamp(t_akhir_terhitung, waktu_timestamp_sebelumnya)}\n"
             )
 
         self.backup_manager.atomic_write_lines(
@@ -804,12 +799,8 @@ class LRCEngine:
                         t_akhir_terhitung = t_start + dur + 0.25
                     baris_jadi = f"{ts} {teks_kata}"
                 else:
-                    teks_terjemahan = format_baris_terjemahan(teks, t_start)
-                    if profile in ("lrc_standar", "karaoke_bersih") and t_start is not None:
-                        ts_terjemahan = format_baris_ts(t_start + 0.01)
-                    else:
-                        ts_terjemahan = ts
-                    baris_jadi = f"{ts_terjemahan} {format_baris_terjemahan(teks, t_start, profile)}"
+                    teks_terjemahan = format_baris_terjemahan(teks, t_start, profile)
+                    baris_jadi = f"{ts} {teks_terjemahan}"
 
                 if baris_jadi != raw:
                     ada_perubahan = True
@@ -825,7 +816,7 @@ class LRCEngine:
             and t_akhir_terhitung is not None
         ):
             baru.append(
-                f"{format_closing_timestamp(t_akhir_terhitung, waktu_timestamp_sebelumnya)} \n"
+                f"{format_closing_timestamp(t_akhir_terhitung, waktu_timestamp_sebelumnya)}\n"
             )
             ada_perubahan = True
 
