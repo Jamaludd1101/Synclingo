@@ -292,6 +292,16 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "opt_sec_safety": "Keamanan File & Aksi",
         "opt_src_label": "Bahasa Sumber",
         "opt_api_label": "Provider API",
+        "preset_profile_universal": "LRC Kompatibel Universal",
+        "preset_profile_enhanced": "Enhanced LRC Karaoke",
+        "preset_profile_srt": "SRT Video Standar",
+        "preset_profile_ass": "ASS Karaoke Video",
+        "ctx_force_lang": "Paksa Bahasa Audio",
+        "ctx_manual_lyrics": "Pilih/Cari Ulang Lirik Manual",
+        "manual_lyrics_title": "Cari Ulang Lirik Manual",
+        "manual_lyrics_prompt": "Masukkan query judul/artis atau tempel tautan/path lirik:",
+        "override_saved_log": "[OVERRIDE] Preferensi per-file disimpan untuk {name}: {detail}",
+        "reason_needs_check": "Alasan perlu cek",
     },
     "en": {
         # General & Header
@@ -571,6 +581,16 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "opt_sec_safety": "File Safety & Actions",
         "opt_src_label": "Source Language",
         "opt_api_label": "API Provider",
+        "preset_profile_universal": "Universal Compatible LRC",
+        "preset_profile_enhanced": "Enhanced Karaoke LRC",
+        "preset_profile_srt": "Standard Video SRT",
+        "preset_profile_ass": "Karaoke Video ASS",
+        "ctx_force_lang": "Force Audio Language",
+        "ctx_manual_lyrics": "Select/Re-search Lyrics Manually",
+        "manual_lyrics_title": "Manual Lyrics Override",
+        "manual_lyrics_prompt": "Enter title/artist query or paste a lyric URL/path:",
+        "override_saved_log": "[OVERRIDE] Per-file preference saved for {name}: {detail}",
+        "reason_needs_check": "Needs-check reason",
     },
 }
 

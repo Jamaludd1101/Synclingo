@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QInputDialog,
     QMenu,
     QMessageBox,
     QProgressBar,
@@ -42,7 +43,12 @@ from PySide6.QtWidgets import (
 
 from ..core.backup_manager import BackupManager
 from ..core.gpu_aligner import GPUForcedAligner, get_gpu_hardware_info_fast
-from ..core.library_index import LibraryIndex, enrich_item_metadata
+from ..core.library_index import (
+    LibraryIndex,
+    build_media_cache_key,
+    enrich_item_metadata,
+    save_file_override,
+)
 from ..core.lrc_engine import AUDIO_EXTENSIONS, LRCEngine
 from ..core.srt_engine import (
     SUBTITLE_EXTENSIONS,
@@ -1425,6 +1431,14 @@ class SyncLingoMainWindow(QMainWindow):
         act_restore = menu.addAction(get_ui_icon("backup_shield", "#1ABC9C", 16), tr("ctx_restore"))
         act_restore.setEnabled(item.get("has_backup") == "1")
         menu.addSeparator()
+        lang_menu = menu.addMenu(get_ui_icon("word_sync", "#3DAEE9", 16), tr("ctx_force_lang"))
+        lang_actions = {}
+        for code in ("AUTO", "EN", "ID", "JA", "KO"):
+            lang_actions[lang_menu.addAction(code)] = code.lower()
+        act_manual_lyrics = menu.addAction(
+            get_ui_icon("lyrics_mode", "#F6B93B", 16), tr("ctx_manual_lyrics")
+        )
+        menu.addSeparator()
         act_open_dir = menu.addAction(get_ui_icon("folder_scan", "#BDC3C7", 16), tr("ctx_open_dir"))
 
         chosen = menu.exec(self.queue_table.viewport().mapToGlobal(pos))
@@ -1439,6 +1453,39 @@ class SyncLingoMainWindow(QMainWindow):
             self.extract_softsub_selected(single_row=row)
         elif chosen == act_restore:
             self._restore_single_row(row)
+        elif chosen in lang_actions:
+            lang_code = lang_actions[chosen]
+            dur_val = float(item.get("duration_sec") or 0.0)
+            id_key = build_media_cache_key(item.get("path", ""), dur_val)
+            save_file_override(id_key, forced_language=lang_code)
+            item["forced_language"] = lang_code
+            self.log_console.append_log(
+                tr(
+                    "override_saved_log",
+                    name=os.path.basename(item.get("path", "")),
+                    detail=f"lang={lang_code.upper()}",
+                )
+            )
+        elif chosen == act_manual_lyrics:
+            default_q = os.path.splitext(os.path.basename(item.get("path", "")))[0]
+            text_val, ok = QInputDialog.getText(
+                self,
+                tr("manual_lyrics_title"),
+                tr("manual_lyrics_prompt"),
+                text=item.get("manual_lyric_candidate", default_q),
+            )
+            if ok and text_val.strip():
+                dur_val = float(item.get("duration_sec") or 0.0)
+                id_key = build_media_cache_key(item.get("path", ""), dur_val)
+                save_file_override(id_key, manual_lyric_candidate=text_val.strip())
+                item["manual_lyric_candidate"] = text_val.strip()
+                self.log_console.append_log(
+                    tr(
+                        "override_saved_log",
+                        name=os.path.basename(item.get("path", "")),
+                        detail=f"manual={text_val.strip()}",
+                    )
+                )
         elif chosen == act_open_dir:
             folder = os.path.dirname(item["path"])
             if os.path.isdir(folder):
@@ -2012,9 +2059,17 @@ class SyncLingoMainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self.preview_panel.stop_preview_audio()
         self._closing = True
+        active_scan = self._scan_worker
         self._stop_active_scan_worker()
-        if self._scan_worker is not None and self._scan_worker.isRunning():
-            self._scan_worker.wait(3000)
+        pending_workers = list(self._retired_workers)
+        if active_scan is not None and active_scan not in pending_workers:
+            pending_workers.append(active_scan)
+        for worker in pending_workers:
+            try:
+                if worker.isRunning():
+                    worker.wait(3000)
+            except RuntimeError:
+                pass
         if self._close_after_worker:
             self.gpu_aligner.unload_model()
             event.accept()

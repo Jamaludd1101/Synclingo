@@ -190,18 +190,49 @@ def detect_file_hallucination(file_path: str, max_scan_lines: int = 120) -> Tupl
     return False, ""
 
 
-def compute_file_hash(file_path: str, max_bytes: int = 512 * 1024) -> str:
-    """Menghitung hash konten ringkas (SHA-256 16 hex) untuk memverifikasi file tidak berubah."""
+def compute_file_hash(file_path: str, chunk_bytes: int = 64 * 1024) -> str:
+    """
+    Menghitung partial hash (SHA-256 16 hex) dari potongan awal, tengah, dan akhir file
+    beserta ukuran file untuk mendeteksi perubahan di bagian mana pun dari file besar.
+    """
     import hashlib
     if not file_path or not os.path.isfile(file_path):
         return ""
     try:
+        size = os.path.getsize(file_path)
         h = hashlib.sha256()
+        h.update(str(size).encode("ascii"))
         with open(file_path, "rb") as f:
-            h.update(f.read(max_bytes))
+            if size <= chunk_bytes * 3:
+                h.update(f.read())
+            else:
+                # Awal
+                h.update(f.read(chunk_bytes))
+                # Tengah
+                f.seek(max(0, (size // 2) - (chunk_bytes // 2)))
+                h.update(f.read(chunk_bytes))
+                # Akhir
+                f.seek(max(0, size - chunk_bytes))
+                h.update(f.read(chunk_bytes))
         return h.hexdigest()[:16]
     except OSError:
         return ""
+
+
+def build_media_cache_key(file_path: str, duration_sec: float = 0.0) -> str:
+    """
+    Membentuk kunci cache deterministik dari kombinasi ukuran file, durasi presisi,
+    dan partial hash (awal, tengah, akhir file).
+    """
+    if not file_path or not os.path.isfile(file_path):
+        return ""
+    try:
+        size = os.path.getsize(file_path)
+    except OSError:
+        return ""
+    phash = compute_file_hash(file_path)
+    dur_ms = int(round(max(0.0, float(duration_sec or 0.0)) * 1000))
+    return f"{size}:{dur_ms}:{phash}"
 
 
 def has_valid_lrc_timestamps(file_path: str) -> bool:
@@ -341,6 +372,123 @@ def enrich_item_metadata(item: Dict[str, str], mode: str = "lyrics") -> Dict[str
 
     enriched["quality_bucket"] = classify_quality_bucket(enriched)
     return enriched
+
+
+OVERRIDES_PATH = os.path.join(CACHE_DIR, "file_overrides.json")
+
+
+def load_file_overrides(path: str = OVERRIDES_PATH) -> Dict[str, Dict[str, str]]:
+    """Memuat override manual per file (forced_language, manual_lyric_candidate, output_profile)."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {
+                str(k): {str(sk): str(sv) for sk, sv in v.items()}
+                for k, v in data.items()
+                if isinstance(v, dict)
+            }
+    except (OSError, ValueError, TypeError):
+        pass
+    return {}
+
+
+def save_file_override(
+    identity_key: str,
+    *,
+    forced_language: Optional[str] = None,
+    manual_lyric_candidate: Optional[str] = None,
+    output_profile: Optional[str] = None,
+    path: str = OVERRIDES_PATH,
+) -> Dict[str, str]:
+    """Menyimpan override manual per file secara atomik berdasarkan kunci identitas file."""
+    if not identity_key:
+        return {}
+    data = load_file_overrides(path)
+    entry = dict(data.get(identity_key, {}))
+    if forced_language is not None:
+        entry["forced_language"] = forced_language.strip().lower()
+    if manual_lyric_candidate is not None:
+        entry["manual_lyric_candidate"] = manual_lyric_candidate.strip()
+    if output_profile is not None:
+        entry["output_profile"] = output_profile.strip().lower()
+    data[identity_key] = entry
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return entry
+
+
+def validate_output_file_on_disk(
+    file_path: str,
+    media_duration_sec: float = 0.0,
+) -> Dict[str, str]:
+    """
+    Validator tunggal yang dijalankan baik saat pemindaian awal maupun segera setelah
+    penulisan atomik selesai — menjamin status UI sebelum dan sesudah relog selalu identik.
+    """
+    if not file_path or not os.path.isfile(file_path):
+        return {
+            "status": "Siap Generate",
+            "hallucination": "0",
+            "hallucination_reason": "",
+            "repair_reason": "File output tidak ditemukan di disk",
+            "valid": "0",
+        }
+
+    bad_hal, hal_reason = detect_file_hallucination(file_path)
+    if bad_hal:
+        return {
+            "status": "Perlu Cek",
+            "hallucination": "1",
+            "hallucination_reason": hal_reason,
+            "repair_reason": f"Halusinasi: {hal_reason}",
+            "valid": "0",
+        }
+
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext == ".lrc":
+        if not has_valid_lrc_timestamps(file_path):
+            return {
+                "status": "Perlu Cek",
+                "hallucination": "0",
+                "hallucination_reason": "",
+                "repair_reason": "Timestamp LRC kosong atau mundur",
+                "valid": "0",
+            }
+        if media_duration_sec > 0.0:
+            try:
+                with open(file_path, "rb") as f:
+                    lines = decode_text_bytes(f.read(256 * 1024)).splitlines()
+                ts_re = re.compile(r"^\[(\d{1,2}):(\d{2}(?:\.\d{1,3})?)\]")
+                last_ts = -1.0
+                for ln in lines:
+                    m = ts_re.match(ln.strip())
+                    if m:
+                        last_ts = max(last_ts, int(m.group(1)) * 60.0 + float(m.group(2)))
+                if last_ts > media_duration_sec + 10.0:
+                    return {
+                        "status": "Perlu Cek",
+                        "hallucination": "0",
+                        "hallucination_reason": "",
+                        "repair_reason": f"Durasi LRC ({last_ts:.1f}s) melebihi durasi media ({media_duration_sec:.1f}s)",
+                        "valid": "0",
+                    }
+            except OSError:
+                pass
+
+    return {
+        "status": "Optimal",
+        "hallucination": "0",
+        "hallucination_reason": "",
+        "repair_reason": "",
+        "valid": "1",
+    }
 
 
 class LibraryIndex:

@@ -59,6 +59,7 @@ class VideoQuery:
     episode: Optional[int] = None
     moviehash: str = ""
     languages: str = "id,en"
+    duration_sec: float = 0.0
 
     def cache_key(self) -> str:
         if self.moviehash:
@@ -297,7 +298,13 @@ class OpenSubtitlesClient:
             self._neg_cache[key] = time.time()
             self._save_negative_cache()
 
-    def _pick_best_result(self, payload: object, preferred_langs: List[str]) -> Optional[SubtitleMatch]:
+    def _pick_best_result(
+        self,
+        payload: object,
+        preferred_langs: List[str],
+        duration_sec: float = 0.0,
+        duration_tolerance_sec: float = 3.0,
+    ) -> Optional[SubtitleMatch]:
         if not isinstance(payload, dict):
             return None
         items = payload.get("data")
@@ -315,6 +322,9 @@ class OpenSubtitlesClient:
             first_file = files[0] or {}
             file_id = int(first_file.get("file_id") or 0)
             if file_id <= 0:
+                continue
+            cand_dur = float(attrs.get("duration") or attrs.get("runtime") or 0.0)
+            if duration_sec > 0 and cand_dur > 0 and abs(cand_dur - duration_sec) > duration_tolerance_sec:
                 continue
             lang = str(attrs.get("language") or "").lower()
             from_hash = bool(attrs.get("moviehash_match"))
@@ -400,7 +410,7 @@ class OpenSubtitlesClient:
                     payload = json.loads(raw.decode("utf-8", errors="replace"))
                 except json.JSONDecodeError:
                     continue
-                match = self._pick_best_result(payload, preferred)
+                match = self._pick_best_result(payload, preferred, duration_sec=query.duration_sec)
                 if match is not None:
                     return match
                 continue

@@ -38,6 +38,35 @@ def norm_banding(teks: str) -> str:
     return re.sub(r"[^\w\s]", "", teks).strip().lower()
 
 
+def parse_id_mapped_translation(
+    raw_text: str,
+    expected_count: int,
+    marker_re: Optional[re.Pattern[str]] = None,
+) -> Optional[List[str]]:
+    """
+    Memetakan kembali blok hasil terjemahan berdasarkan ID unik [[SL<n>]] tanpa memecah
+    berdasarkan tanda baca atau newline (mencegah pergeseran timestamp baris di bawahnya).
+    """
+    pat = marker_re or re.compile(r"\[\[SL(\d+)\]\]\s*")
+    matches = list(pat.finditer(raw_text or ""))
+    if not matches:
+        return None
+    mapped: Dict[int, str] = {}
+    for pos, m in enumerate(matches):
+        try:
+            item_id = int(m.group(1))
+        except ValueError:
+            continue
+        start = m.end()
+        end = matches[pos + 1].start() if pos + 1 < len(matches) else len(raw_text)
+        value = " ".join((raw_text[start:end] or "").splitlines()).strip()
+        if 0 <= item_id < expected_count:
+            mapped[item_id] = value
+    if len(mapped) != expected_count:
+        return None
+    return [mapped[i] for i in range(expected_count)]
+
+
 class MultiProviderTranslator:
     """Mesin terjemahan tangguh dengan Circuit Breaker dan cache persisten JSON."""
 
@@ -198,13 +227,16 @@ class MultiProviderTranslator:
             chunks.append(chunk)
 
         hasil_total: List[str] = []
+        id_marker_re = re.compile(r"\[\[SL(\d+)\]\]\s*")
         for idx, c in enumerate(chunks):
+            # Ikat setiap baris sumber dengan ID unik agar tidak pernah bergeser
+            tagged_lines = [f"[[SL{i}]] {line.replace(chr(10), ' ').strip()}" for i, line in enumerate(c)]
             r = self.session.post(
                 "https://www.bing.com/ttranslatev3",
                 params={"isVertical": "1", "IG": cfg["ig"], "IID": "translator.5024.1"},
                 data={
                     "fromLang": from_lang,
-                    "text": "\n".join(c),
+                    "text": "\n".join(tagged_lines),
                     "to": self.target_lang,
                     "token": cfg["token"],
                     "key": cfg["key"],
@@ -216,10 +248,10 @@ class MultiProviderTranslator:
             if isinstance(data, dict) and data.get("ShowCaptcha"):
                 raise RuntimeError("Bing meminta CAPTCHA")
             teks_hasil = data[0]["translations"][0]["text"]
-            baris = [b.strip() for b in teks_hasil.split("\n")]
-            if len(baris) != len(c):
-                raise ValueError("Jumlah baris Bing batch bergeser")
-            hasil_total.extend(baris)
+            mapped = parse_id_mapped_translation(teks_hasil, len(c), id_marker_re)
+            if mapped is None:
+                raise ValueError("Pemetaan ID baris Bing batch tidak lengkap")
+            hasil_total.extend(mapped)
             if idx + 1 < len(chunks):
                 time.sleep(random.uniform(0.7, 1.3))
         return hasil_total

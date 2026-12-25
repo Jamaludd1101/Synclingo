@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 import time
 from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .backup_manager import BackupManager, decode_text_bytes
@@ -27,7 +28,10 @@ from .library_index import is_hallucinated_line
 from .lrc_engine import (
     LINE_PATTERN,
     LRCProfile,
+    OFFSET_TAG_PATTERN,
     SINGLE_TS_PATTERN,
+    apply_lrc_offset,
+    parse_lrc_offset_ms,
     SKIP_WORDS,
     TAG_MARKER_GPU,
     VOCAL_PREFIX_PATTERN,
@@ -46,6 +50,7 @@ from .lrc_engine import (
 )
 from .model_selector import DEFAULT_COMPUTE_TYPE, MODEL_SMALL, MODEL_TURBO, extract_media_metadata_fallback
 from .srt_engine import (
+    build_ffmpeg_audio_extract_cmd,
     clamp_subtitle_duration,
     format_srt_seconds,
     probe_media_streams,
@@ -267,6 +272,54 @@ def normalize_whisper_lang(code: Optional[str]) -> Optional[str]:
     return None
 
 
+def _segments_to_word_objects(segments: Optional[List[Dict]]) -> List[SimpleNamespace]:
+    """
+    Membungkus dictionary kata dari _run_transcribe_once() menjadi objek ber-atribut
+    .word, .start, .end agar kompatibel dengan pencocokan norm_kata di align_lrc_file().
+    Jika daftar words kosong, pecah teks segmen dan interpolasi waktu secara merata.
+    """
+    result: List[SimpleNamespace] = []
+    for seg in segments or []:
+        if not isinstance(seg, dict):
+            continue
+        words = seg.get("words") or []
+        if words:
+            for w in words:
+                if not isinstance(w, dict):
+                    continue
+                w_text = str(w.get("word", "") or "").strip()
+                if not w_text:
+                    continue
+                try:
+                    w_start = float(w.get("start", seg.get("start", 0.0)) or 0.0)
+                    w_end = float(w.get("end", w_start + 0.05) or (w_start + 0.05))
+                except (TypeError, ValueError):
+                    continue
+                result.append(
+                    SimpleNamespace(
+                        word=w_text,
+                        start=max(0.0, w_start),
+                        end=max(w_start + 0.05, w_end),
+                    )
+                )
+        else:
+            raw_text = str(seg.get("text", "") or "").strip()
+            tokens = raw_text.split()
+            if not tokens:
+                continue
+            try:
+                s_start = max(0.0, float(seg.get("start", 0.0) or 0.0))
+                s_end = max(s_start + 0.05, float(seg.get("end", s_start + 0.5) or (s_start + 0.5)))
+            except (TypeError, ValueError):
+                continue
+            step = (s_end - s_start) / len(tokens)
+            for idx, tok in enumerate(tokens):
+                ws = s_start + idx * step
+                we = max(ws + 0.05, ws + step)
+                result.append(SimpleNamespace(word=tok, start=ws, end=we))
+    return result
+
+
 def _is_missing_cuda_lib_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return any(
@@ -333,6 +386,156 @@ def _is_cuda_oom(exc: Exception) -> bool:
 
 def norm_kata(teks: str) -> str:
     return re.sub(r"[^\w']", "", teks).lower()
+
+
+def find_separated_vocals_track(audio_path: str) -> Optional[str]:
+    """
+    Mencari trek vokal terpisah (mis. dari Demucs/UVR) di folder yang sama atau subfolder stems/
+    untuk diprioritaskan sebelum forced alignment agar instrumen keras tidak menggeser kata.
+    """
+    if not audio_path:
+        return None
+    folder = os.path.dirname(os.path.abspath(audio_path))
+    stem = os.path.splitext(os.path.basename(audio_path))[0]
+    candidates = [
+        os.path.join(folder, f"{stem}_vocals.wav"),
+        os.path.join(folder, f"{stem}.vocals.wav"),
+        os.path.join(folder, f"{stem}_vocals.flac"),
+        os.path.join(folder, "stems", stem, "vocals.wav"),
+        os.path.join(folder, "separated", "htdemucs", stem, "vocals.wav"),
+    ]
+    for cand in candidates:
+        if os.path.isfile(cand) and os.path.getsize(cand) > 1024:
+            return cand
+    return None
+
+
+def compute_safe_median_offset(
+    anchor_pairs: List[Tuple[float, float]],
+    min_anchors: int = 3,
+    min_apply_sec: float = 0.5,
+    max_correction_sec: float = 15.0,
+) -> float:
+    """
+    Menghitung median offset (aligned - original) dari anchor berkepercayaan tinggi
+    untuk mengoreksi pergeseran konstan (mis. intro panjang video klip) dengan batas aman.
+    """
+    if len(anchor_pairs) < min_anchors:
+        return 0.0
+    deltas = sorted(aligned - orig for orig, aligned in anchor_pairs)
+    mid = len(deltas) // 2
+    median_delta = (deltas[mid] if len(deltas) % 2 == 1 else (deltas[mid - 1] + deltas[mid]) / 2.0)
+    # Hanya terapkan jika konsisten (MAD <= 1.5s) dan berada dalam rentang aman
+    abs_devs = sorted(abs(d - median_delta) for d in deltas)
+    mad = abs_devs[mid] if len(abs_devs) % 2 == 1 else (abs_devs[mid - 1] + abs_devs[mid]) / 2.0
+    if mad > 1.5:
+        return 0.0
+    if abs(median_delta) < min_apply_sec or abs(median_delta) > max_correction_sec:
+        return 0.0
+    return median_delta
+
+
+def build_vad_chunks_with_overlap(
+    duration_sec: float,
+    chunk_sec: float = 25.0,
+    overlap_sec: float = 0.75,
+) -> List[Tuple[float, float]]:
+    """
+    Memotong durasi audio/video panjang (1–3 jam) menjadi daftar chunk 20–30 detik
+    dengan overlap 0.5–1.0 detik di batas potongan.
+    """
+    total = max(0.0, float(duration_sec))
+    if total <= 0.0:
+        return []
+    c_len = max(5.0, float(chunk_sec))
+    ov = max(0.0, min(c_len * 0.25, float(overlap_sec)))
+    if total <= c_len:
+        return [(0.0, total)]
+
+    step = c_len - ov
+    chunks: List[Tuple[float, float]] = []
+    start = 0.0
+    while start < total:
+        end = min(total, start + c_len)
+        chunks.append((round(start, 3), round(end, 3)))
+        if end >= total:
+            break
+        start += step
+    return chunks
+
+
+def merge_overlapping_segments(
+    segments: List[Dict],
+    overlap_tolerance_sec: float = 1.0,
+) -> List[Dict]:
+    """
+    Menggabungkan kembali segmen dari chunk ber-overlap ke garis waktu absolut
+    tanpa duplikasi baris di area overlap.
+    """
+    if not segments:
+        return []
+    ordered = sorted(segments, key=lambda s: (float(s.get("start", 0.0)), float(s.get("end", 0.0))))
+    merged: List[Dict] = []
+    for seg in ordered:
+        txt = str(seg.get("text", "")).strip()
+        norm_txt = " ".join(re.findall(r"[a-zA-Z0-9']+", txt.lower()))
+        if not norm_txt:
+            continue
+        cur_s = float(seg.get("start", 0.0))
+        cur_e = float(seg.get("end", cur_s))
+        if merged:
+            prev = merged[-1]
+            prev_txt = " ".join(re.findall(r"[a-zA-Z0-9']+", str(prev.get("text", "")).lower()))
+            prev_s = float(prev.get("start", 0.0))
+            prev_e = float(prev.get("end", prev_s))
+            if norm_txt == prev_txt and abs(cur_s - prev_s) <= overlap_tolerance_sec:
+                # Pertahankan segmen berdurasi lebih panjang
+                if (cur_e - cur_s) > (prev_e - prev_s):
+                    merged[-1] = seg
+                continue
+            if cur_s < prev_e and norm_txt == prev_txt:
+                continue
+        merged.append(seg)
+    return merged
+
+
+def run_with_oom_backoff(
+    process_batch_fn: Callable[[List, int], List],
+    items: List,
+    initial_batch_size: int = 8,
+    cleanup_fn: Optional[Callable[[], None]] = None,
+) -> List:
+    """
+    Menjalankan pemrosesan batch dengan ukuran batch dinamis:
+    saat OutOfMemoryError terjadi, bersihkan cache CUDA, bagi dua batch_size,
+    dan ulangi chunk yang gagal tanpa menghentikan seluruh antrean batch.
+    """
+    if not items:
+        return []
+    cleanup = cleanup_fn or cleanup_gpu_memory
+    batch_size = max(1, int(initial_batch_size))
+    results: List = []
+    idx = 0
+    while idx < len(items):
+        batch = items[idx : idx + batch_size]
+        try:
+            out = process_batch_fn(batch, batch_size)
+            results.extend(out)
+            idx += len(batch)
+        except Exception as exc:
+            if not _is_cuda_oom(exc) or batch_size <= 1:
+                raise
+            cleanup()
+            batch_size = max(1, batch_size // 2)
+    return results
+
+
+def enforce_monotonic_timestamp(candidate: float, prev_time: Optional[float], min_step: float = 0.0) -> float:
+    """Menjaga timestamp selalu >= 0.0 dan monoton naik terhadap timestamp sebelumnya."""
+    val = max(0.0, float(candidate))
+    if prev_time is not None:
+        val = max(val, float(prev_time) + min_step)
+    return val
 
 
 def filter_hallucinated_segments(
@@ -420,6 +623,7 @@ class GPUForcedAligner:
         self._loaded_compute_type = ""
         self._backend = ""  # "faster_whisper" atau "stable_whisper"
         self.drift_threshold = 2.5
+        self.lead_in_sec = 0.12  # kompensasi baca awal default 120 ms (tidak pernah < 0.0)
         self.last_error: str = ""
         self.last_status: str = ""
         self.last_audio_error: str = ""
@@ -455,10 +659,21 @@ class GPUForcedAligner:
 
         target_device = device
         if target_device == "auto":
-            target_device = "cuda" if (torch is not None and torch.cuda.is_available()) else "cpu"
-        elif target_device == "cuda" and (torch is None or not torch.cuda.is_available()):
-            self._log("[PERINGATAN] CUDA tidak terdeteksi, beralih otomatis ke CPU.")
-            target_device = "cpu"
+            if torch is not None:
+                target_device = "cuda" if torch.cuda.is_available() else "cpu"
+            else:
+                has_hw_gpu, _ = get_gpu_hardware_info_fast()
+                target_device = "cuda" if has_hw_gpu else "cpu"
+        elif target_device == "cuda":
+            if torch is not None:
+                if not torch.cuda.is_available():
+                    self._log("[PERINGATAN] CUDA tidak terdeteksi, beralih otomatis ke CPU.")
+                    target_device = "cpu"
+            else:
+                has_hw_gpu, _ = get_gpu_hardware_info_fast()
+                if not has_hw_gpu:
+                    self._log("[PERINGATAN] CUDA tidak terdeteksi, beralih otomatis ke CPU.")
+                    target_device = "cpu"
 
         # 1. Backend faster-whisper (int8_float16) untuk transkripsi hemat VRAM
         if prefer_faster:
@@ -640,6 +855,7 @@ class GPUForcedAligner:
         metadata: Optional[Dict[str, object]] = None,
         profile: LRCProfile = "bilingual_lengkap",
         keep_closing_blank: bool = True,
+        include_closing_word_tag: bool = False,
     ) -> str:
         """Memformat daftar segmen bersih menjadi teks .lrc, .srt, atau .ass."""
         profile = normalisasi_profil_lrc(profile)
@@ -706,6 +922,8 @@ class GPUForcedAligner:
                         if idx_w == len(words) - 1:
                             if profile == "lrc_standar":
                                 parts.append(w_text)
+                            elif profile == "karaoke_bersih" and not include_closing_word_tag:
+                                parts.append(f"{format_kata_ts(w_start)}{w_text}")
                             else:
                                 parts.append(f"{format_kata_ts(w_start)}{w_text}{format_kata_ts(w_end)}")
                             last_end = w_end
@@ -900,29 +1118,14 @@ class GPUForcedAligner:
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             return False
-        cmd = [
-            ffmpeg,
-            "-y",
-            "-nostats",
-            "-loglevel",
-            "error",
-            "-ss",
-            f"{start_sec:.2f}",
-            "-t",
-            f"{duration_sec:.2f}",
-            "-i",
-            media_path,
-            "-map",
-            f"0:a:{audio_track_index}",
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-c:a",
-            "pcm_s16le",
-            chunk_wav,
-        ]
+        cmd = build_ffmpeg_audio_extract_cmd(
+            ffmpeg_path=ffmpeg,
+            media_path=media_path,
+            output_wav=chunk_wav,
+            start_sec=start_sec,
+            duration_sec=duration_sec,
+            audio_track_index=audio_track_index,
+        )
         try:
             proc = subprocess.run(
                 cmd,
@@ -1077,13 +1280,13 @@ class GPUForcedAligner:
                         except Exception as exc:
                             if self._backend == "faster_whisper" and _is_missing_cuda_lib_error(exc):
                                 self._log(
-                                    f"[CUDA LIB] {exc}. Beralih otomatis ke backend stable-ts di {device.upper()}..."
+                                    f"[CUDA LIB] {exc}. Beralih otomatis ke faster-whisper CPU (int8)..."
                                 )
                                 self.unload_model()
                                 self.ensure_model_loaded(
                                     model_name=model_name,
-                                    device=device,
-                                    prefer_faster=False,
+                                    device="cpu",
+                                    prefer_faster=True,
                                     stop_check=stop_check,
                                 )
                                 chunk_segs = self._run_transcribe_once(
@@ -1384,16 +1587,40 @@ class GPUForcedAligner:
                     dur = 0.0
                     if shutil.which("ffprobe"):
                         dur = float(probe_media_streams(audio_path, timeout=5.0).get("duration", 0.0) or 0.0)
-                    start_s = 25.0 if dur > 55.0 else 0.0
-                    if self._extract_audio_chunk(audio_path, det_wav, start_s, 30.0, 0):
-                        with wave.open(det_wav, "rb") as wf:
+                    sample_starts = [0.0]
+                    if dur > 90.0:
+                        sample_starts = [max(0.0, dur * 0.15), max(0.0, dur * 0.50), max(0.0, dur * 0.78)]
+                    elif dur > 55.0:
+                        sample_starts = [20.0, max(0.0, dur * 0.55)]
+                    agg_probs: Dict[str, float] = {}
+                    for s_idx, start_s in enumerate(sample_starts):
+                        seg_wav = os.path.join(tmp_det_ctx.name, f"sample_{s_idx}.wav")
+                        if not self._extract_audio_chunk(audio_path, seg_wav, start_s, 25.0, 0):
+                            continue
+                        with wave.open(seg_wav, "rb") as wf:
                             raw_pcm = wf.readframes(wf.getnframes())
-                        audio = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                        seg_audio = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                        if seg_audio.size < 16000:
+                            continue
+                        seg_energy = float(np.sqrt(np.mean(seg_audio ** 2)))
+                        weight = max(0.1, seg_energy)
+                        seg_pad = whisper.pad_or_trim(seg_audio)
+                        mel = whisper.log_mel_spectrogram(
+                            seg_pad, n_mels=self._model.dims.n_mels
+                        ).to(self._model.device)
+                        with self._inference_ctx():
+                            _, probs = self._model.detect_language(mel)
+                        for lang_code, prob in (probs or {}).items():
+                            agg_probs[lang_code] = agg_probs.get(lang_code, 0.0) + float(prob) * weight
+                    if agg_probs:
+                        bahasa_terdeteksi = max(agg_probs, key=agg_probs.get)
+                        if bahasa_terdeteksi:
+                            return bahasa_terdeteksi
                 if audio is None:
                     audio = self._load_audio_as_float32(audio_path)
                 if audio is not None:
-                    if len(audio) > 16000 * 50:
-                        mulai = 16000 * 25
+                    if len(audio) > 16000 * 60:
+                        mulai = len(audio) // 3
                         audio = audio[mulai : mulai + 16000 * 30]
                     audio = whisper.pad_or_trim(audio)
                     mel = whisper.log_mel_spectrogram(
@@ -1428,6 +1655,7 @@ class GPUForcedAligner:
         kelompok_ts: Dict[str, List[str]] = {}
         urutan_ts: List[str] = []
 
+        offset_ms = parse_lrc_offset_ms(lines)
         for line in lines:
             clean = line.strip()
             if clean.lower() == TAG_MARKER_GPU:
@@ -1435,7 +1663,8 @@ class GPUForcedAligner:
             m = LINE_PATTERN.match(clean)
             if not m:
                 if clean.startswith("[") and not SINGLE_TS_PATTERN.match(clean):
-                    meta_header.append(clean)
+                    if not OFFSET_TAG_PATTERN.match(clean):
+                        meta_header.append(clean)
                 continue
 
             semua_ts = SINGLE_TS_PATTERN.findall(m.group(1))
@@ -1443,7 +1672,12 @@ class GPUForcedAligner:
             teks_bersih = WORD_TS_PATTERN.sub("", teks_mentah).replace("\u200b", "").strip()
 
             for mm, ss, xx in semua_ts:
-                ts_str = f"[{mm}:{ss}.{xx}]"
+                ts_raw = f"[{mm}:{ss}.{xx}]"
+                t_raw = parse_detik(ts_raw)
+                if t_raw is not None and offset_ms != 0:
+                    ts_str = format_baris_ts(apply_lrc_offset(t_raw, offset_ms))
+                else:
+                    ts_str = ts_raw
                 if ts_str not in kelompok_ts:
                     kelompok_ts[ts_str] = []
                     urutan_ts.append(ts_str)
@@ -1503,6 +1737,7 @@ class GPUForcedAligner:
         stop_check: Optional[Callable[[], bool]] = None,
         profile: LRCProfile = "bilingual_lengkap",
         keep_closing_blank: bool = True,
+        include_closing_word_tag: bool = False,
     ) -> str:
         """
         Menyelaraskan waktu per kata pada file .lrc menggunakan stable-ts GPU.
@@ -1552,7 +1787,26 @@ class GPUForcedAligner:
             return "SKIPPED"
         idx_terakhir_berisi = indeks_berisi[-1]
 
-        self.ensure_model_loaded(model_name=model_name, device=device, prefer_faster=False)
+        try:
+            self.ensure_model_loaded(
+                model_name=model_name,
+                device=device,
+                prefer_faster=False,
+                stop_check=stop_check,
+            )
+        except (RuntimeError, ImportError) as exc:
+            err_low = str(exc).lower()
+            if not any(k in err_low for k in ("stable-ts", "stable_whisper", "torch")):
+                raise
+            self._log(
+                "[ALIGN FALLBACK] stable-ts/torch tidak tersedia, menyelaraskan menggunakan faster-whisper (word_timestamps=True)..."
+            )
+            self.ensure_model_loaded(
+                model_name=model_name,
+                device=device,
+                prefer_faster=True,
+                stop_check=stop_check,
+            )
 
         kode_bahasa = (
             source_lang.strip().lower()
@@ -1591,41 +1845,83 @@ class GPUForcedAligner:
                 else "\n".join(teks_untuk_align)
             )
 
-            align_audio = self._load_audio_as_float32(audio_path)
-            if align_audio is None:
-                if self.last_audio_error:
+            vocals_path = find_separated_vocals_track(audio_path)
+            if vocals_path:
+                self._log(f"[VOCAL STEM] Menggunakan trek vokal terpisah: {os.path.basename(vocals_path)}")
+            align_source = vocals_path or audio_path
+            self.last_audio_error = ""
+            with tempfile.TemporaryDirectory(prefix="synclingo_align_") as _align_tmp_dir:
+                temp_wav = os.path.join(_align_tmp_dir, "align_input.wav")
+                extracted_ok = self._extract_audio_chunk(align_source, temp_wav, 0.0, 0.0)
+                if extracted_ok and os.path.isfile(temp_wav):
+                    align_input = temp_wav
+                elif self.last_audio_error:
                     raise RuntimeError(
                         f"{self.last_audio_error}: {os.path.basename(audio_path)}"
                     )
-                align_audio = audio_path
-            try:
-                with self._inference_ctx():
-                    hasil_align = self._model.align(
-                        align_audio,
-                        payload_teks,
-                        language=kode_bahasa,
-                        regroup=False,
-                        verbose=False,
+                else:
+                    align_input = align_source
+                if self._backend == "faster_whisper":
+                    try:
+                        fw_segs = self._run_transcribe_once(
+                            align_input,
+                            kode_bahasa,
+                            strict_vad=False,
+                            vad_enabled=True,
+                            stop_check=stop_check,
+                        )
+                    except Exception as exc:
+                        if _is_missing_cuda_lib_error(exc) or (
+                            self._loaded_device == "cuda" and _is_cuda_oom(exc)
+                        ):
+                            self._log(
+                                f"[ALIGN FALLBACK] {exc}. Mengulang faster-whisper di CPU (int8)..."
+                            )
+                            self.unload_model()
+                            self.ensure_model_loaded(
+                                model_name=model_name,
+                                device="cpu",
+                                prefer_faster=True,
+                                stop_check=stop_check,
+                            )
+                            fw_segs = self._run_transcribe_once(
+                                align_input,
+                                kode_bahasa,
+                                strict_vad=False,
+                                vad_enabled=True,
+                                stop_check=stop_check,
+                            )
+                        else:
+                            raise
+                    fw_words = _segments_to_word_objects(fw_segs)
+                    hasil_align = SimpleNamespace(
+                        segments=[],
+                        all_words=lambda _words=fw_words: _words,
                     )
-            except Exception as exc:
-                if not (self._loaded_device == "cuda" and _is_cuda_oom(exc)):
-                    raise
-                self._log(f"[VRAM] CUDA OOM saat align ({exc}). Mengulang di CPU...")
-                self.unload_model()
-                self.ensure_model_loaded(model_name=model_name, device="cpu", prefer_faster=False)
-                with self._inference_ctx():
-                    hasil_align = self._model.align(
-                        align_audio,
-                        payload_teks,
-                        language=kode_bahasa,
-                        regroup=False,
-                        verbose=False,
-                    )
-            finally:
-                try:
-                    del align_audio
-                except Exception:
-                    pass
+                else:
+                    try:
+                        with self._inference_ctx():
+                            hasil_align = self._model.align(
+                                align_input,
+                                payload_teks,
+                                language=kode_bahasa,
+                                regroup=False,
+                                verbose=False,
+                            )
+                    except Exception as exc:
+                        if not (self._loaded_device == "cuda" and _is_cuda_oom(exc)):
+                            raise
+                        self._log(f"[VRAM] CUDA OOM saat align ({exc}). Mengulang di CPU...")
+                        self.unload_model()
+                        self.ensure_model_loaded(model_name=model_name, device="cpu", prefer_faster=False)
+                        with self._inference_ctx():
+                            hasil_align = self._model.align(
+                                align_input,
+                                payload_teks,
+                                language=kode_bahasa,
+                                regroup=False,
+                                verbose=False,
+                            )
 
             if stop_check and stop_check():
                 self._log(f"[HENTI AMAN] {nama} dibatalkan sebelum penulisan.")
@@ -1660,7 +1956,7 @@ class GPUForcedAligner:
                             and kandidat.start is not None
                             and not math.isnan(float(kandidat.start))
                         ):
-                            t_w_start = max(0.0, float(kandidat.start) - 0.03)
+                            t_w_start = max(0.0, float(kandidat.start) - max(0.0, self.lead_in_sec))
                             t_w_end = max(t_w_start + 0.05, float(kandidat.end))
                             hasil_kata_baris.append((t_w_start, t_w_end, k_asli))
                         else:
@@ -1695,7 +1991,7 @@ class GPUForcedAligner:
                             and kandidat.start is not None
                             and not math.isnan(float(kandidat.start))
                         ):
-                            t_w_start = max(0.0, float(kandidat.start) - 0.03)
+                            t_w_start = max(0.0, float(kandidat.start) - max(0.0, self.lead_in_sec))
                             t_w_end = max(t_w_start + 0.05, float(kandidat.end))
                             hasil_kata_baris.append((t_w_start, t_w_end, k_asli))
                         else:
@@ -1710,6 +2006,20 @@ class GPUForcedAligner:
                 [(t, teks) for t, _, teks, _ in entri if teks]
             )
 
+            anchor_pairs: List[Tuple[float, float]] = []
+            for i_a, (t_orig_a, _ts_a, _asli_a, _terj_a) in enumerate(entri):
+                if t_orig_a is None or i_a not in peta_baris_kata:
+                    continue
+                valid_a = [w[0] for w in peta_baris_kata[i_a] if w[0] is not None]
+                if valid_a:
+                    anchor_pairs.append((t_orig_a, valid_a[0]))
+            median_intro_offset = compute_safe_median_offset(anchor_pairs)
+            if median_intro_offset != 0.0:
+                self._log(
+                    f"[OFFSET] Koreksi median offset konstan terdeteksi: {median_intro_offset:+.2f} dtk"
+                )
+            prev_line_ts: Optional[float] = None
+
             for i, (t_orig, ts_orig, asli, terj_lama) in enumerate(entri):
                 terjemahan = peta_terj_baru.get(i, terj_lama)
                 if i not in peta_baris_kata:
@@ -1721,8 +2031,13 @@ class GPUForcedAligner:
                 daftar_kata = peta_baris_kata[i]
                 waktu_valid = [w[0] for w in daftar_kata if w[0] is not None]
                 t_baris = waktu_valid[0] if waktu_valid else (t_orig or 0.0)
+                t_orig_adj = (
+                    max(0.0, t_orig + median_intro_offset) if t_orig is not None else None
+                )
+                if prev_line_ts is not None and t_baris < prev_line_ts:
+                    t_baris = enforce_monotonic_timestamp(t_baris, prev_line_ts, min_step=0.0)
 
-                if t_orig is not None and abs(t_baris - t_orig) > self.drift_threshold:
+                if t_orig_adj is not None and abs(t_baris - t_orig_adj) > self.drift_threshold:
                     t_next_orig: Optional[float] = None
                     for j in range(i + 1, len(entri)):
                         kandidat = entri[j][0]
@@ -1737,6 +2052,7 @@ class GPUForcedAligner:
                         is_baris_terakhir=(i == idx_terakhir_berisi),
                         paksa_hitung_ulang=True,
                         profile=profile,
+                        include_closing_word_tag=include_closing_word_tag,
                     )
                     baru.append(f"{ts_orig} {teks_fallback}\n")
                     if enable_bilingual and terjemahan:
@@ -1759,6 +2075,8 @@ class GPUForcedAligner:
                                 w_end = max(w_end, w_start + 0.02)
                             if profile == "lrc_standar":
                                 potongan.append(k_teks)
+                            elif profile == "karaoke_bersih" and not include_closing_word_tag:
+                                potongan.append(f"{format_kata_ts(w_start)}{k_teks}")
                             else:
                                 potongan.append(f"{format_kata_ts(w_start)}{k_teks}{format_kata_ts(w_end)}")
                             waktu_selesai_terakhir = w_end
@@ -1771,6 +2089,7 @@ class GPUForcedAligner:
                     else:
                         potongan.append(k_teks)
 
+                prev_line_ts = t_baris
                 baru.append(f"{ts_baris} {' '.join(potongan)}\n")
                 if enable_bilingual and terjemahan:
                     translation_ts = ts_baris
@@ -1791,7 +2110,7 @@ class GPUForcedAligner:
             self.backup_manager.atomic_write_lines(
                 lrc_path,
                 baru,
-                encoding=enc,
+                encoding="utf-8",
                 base_folder=base_folder,
                 create_backup=create_backup,
             )

@@ -18,7 +18,7 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=dist
 OutputBaseFilename=SyncLingo-Setup-{#MyAppVersion}
-Compression=lzma2/max
+Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\{#MyAppExeName}
@@ -34,7 +34,7 @@ Name: "indonesian"; MessagesFile: "compiler:Languages\Indonesian.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "dist\SyncLingo\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.bin,*.pt,*.pth,*.safetensors,*.onnx,__pycache__,*.pyc,.pytest_cache,*.log"
+Source: "dist\SyncLingo\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "models\*,cache\*,huggingface\*,__pycache__\*,*.pyc,.pytest_cache\*,*.log"
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

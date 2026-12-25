@@ -12,6 +12,7 @@ import os
 import re
 import statistics
 import threading
+from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Literal, Optional, Tuple
 
 from .backup_manager import BackupManager, decode_text_bytes, encoding_for_raw
@@ -21,6 +22,7 @@ LINE_PATTERN = re.compile(r"^((?:\[\d{2}:\d{2}\.\d{2,3}\])+)\s*(.*)$")
 SINGLE_TS_PATTERN = re.compile(r"\[(\d{2}):(\d{2})\.(\d{2,3})\]")
 VOCAL_PREFIX_PATTERN = re.compile(r"^v\d+\s*:\s*", re.IGNORECASE)
 WORD_TS_PATTERN = re.compile(r"<\d{2}:\d{2}\.\d{2,3}>\s*")
+OFFSET_TAG_PATTERN = re.compile(r"^\[offset\s*:\s*([+-]?\d+)\s*\]$", re.IGNORECASE)
 TAG_MARKER_GPU = "[re:stable-ts]"
 SKIP_WORDS = {"♪", "...", "instrumental", "music"}
 AUDIO_EXTENSIONS = (".flac", ".mp3", ".m4a", ".opus", ".ogg", ".wav")
@@ -35,13 +37,105 @@ LRCProfile = Literal[
 ]
 
 
+OUTPUT_PROFILE_PRESETS: Dict[str, str] = {
+    "universal": "LRC Kompatibel Universal",
+    "enhanced_karaoke": "Enhanced LRC Karaoke",
+    "srt": "SRT Video Standar",
+    "ass": "ASS Karaoke Video",
+}
+
+
+@dataclass(slots=True)
+class LyricWord:
+    """Satu kata lirik dalam model data internal tunggal (detik absolut)."""
+    text: str
+    start: float
+    end: float
+
+
+@dataclass(slots=True)
+class LyricLine:
+    """Satu baris lirik dalam model data internal tunggal (1 baris = 1 timestamp awal)."""
+    start: float
+    words: List[LyricWord] = field(default_factory=list)
+    translation: str = ""
+
+    @property
+    def plain_text(self) -> str:
+        return " ".join(w.text for w in self.words if w.text).strip()
+
+
+def export_universal_lrc(
+    lines: List[LyricLine],
+    *,
+    profile: str = "universal",
+    offset_ms: int = 0,
+    include_closing_word_tag: bool = False,
+    emit_zero_offset_header: bool = True,
+    headers: Optional[List[str]] = None,
+) -> str:
+    """
+    Mengekspor model data internal tunggal (LyricLine/LyricWord) ke .lrc:
+    - UTF-8 tanpa BOM, line ending LF seragam
+    - Presisi 2 digit sentidetik (.xx)
+    - Offset baking default: offset ditanam ke semua timestamp baris & kata,
+      lalu header ditulis [offset:0] (atau dihilangkan bila emit_zero_offset_header=False)
+    - Satu baris = satu timestamp awal (tanpa multi-timestamp [t1][t2])
+    - Monoton naik & tidak pernah < 00:00.00
+    - Tag penutup kosong <mm:ss.xx> di akhir baris NONAKTIF secara default
+    """
+    norm_prof = normalisasi_profil_lrc(profile)
+    out: List[str] = []
+    for hdr in (headers or []):
+        clean_h = hdr.strip()
+        if not clean_h or OFFSET_TAG_PATTERN.match(clean_h):
+            continue
+        out.append(clean_h)
+    if emit_zero_offset_header:
+        out.append("[offset:0]")
+
+    sorted_lines = sorted(lines, key=lambda ln: max(0.0, float(ln.start)))
+    prev_line_s = 0.0
+    for ln in sorted_lines:
+        baked_line_s = max(0.0, apply_lrc_offset(float(ln.start), offset_ms), prev_line_s)
+        prev_line_s = baked_line_s
+        ts_baris = format_baris_ts(baked_line_s)
+
+        if norm_prof == "lrc_standar" or not ln.words:
+            body = ln.plain_text
+        else:
+            prev_word_s = baked_line_s
+            word_parts: List[str] = []
+            last_end_s = baked_line_s
+            for w in ln.words:
+                w_text = (w.text or "").strip()
+                if not w_text:
+                    continue
+                ws = max(baked_line_s, apply_lrc_offset(float(w.start), offset_ms), prev_word_s)
+                we = max(ws, apply_lrc_offset(float(w.end), offset_ms))
+                prev_word_s = ws
+                last_end_s = max(last_end_s, we)
+                word_parts.append(f"{format_kata_ts(ws)}{w_text}")
+            if word_parts and include_closing_word_tag:
+                word_parts[-1] = f"{word_parts[-1]}{format_kata_ts(last_end_s)}"
+            body = " ".join(word_parts)
+
+        out.append(f"{ts_baris} {body}" if body else ts_baris)
+        if ln.translation and ln.translation.strip():
+            tr_txt = format_baris_terjemahan(ln.translation, baked_line_s, norm_prof)
+            if tr_txt:
+                out.append(f"{ts_baris} {tr_txt}")
+
+    return ("\n".join(out) + "\n") if out else ""
+
+
 def normalisasi_profil_lrc(profile: str) -> Literal["bilingual_lengkap", "lrc_standar", "karaoke_bersih"]:
-    """Mengubah nama lama atau nama kode menjadi nama profil LRC yang mudah dipahami."""
+    """Mengubah nama lama, preset ringkas, atau nama kode menjadi profil LRC internal."""
     if profile in ("fooyin", "bilingual_lengkap"):
         return "bilingual_lengkap"
-    if profile in ("standard", "lrc_standar"):
+    if profile in ("standard", "lrc_standar", "universal"):
         return "lrc_standar"
-    if profile in ("karaoke_clean", "karaoke_bersih"):
+    if profile in ("karaoke_clean", "karaoke_bersih", "enhanced_karaoke"):
         return "karaoke_bersih"
     return "bilingual_lengkap"
 
@@ -64,6 +158,33 @@ def format_lrc_metadata_headers(
         mins, secs = divmod(total_sec, 60)
         headers.append(f"[length:{mins:02d}:{secs:02d}]\n")
     return headers
+
+
+def parse_lrc_offset_ms(lines: List[str]) -> int:
+    """
+    Membaca nilai [offset:+/-ms] dari header file LRC.
+    Sesuai konvensi LRC: nilai positif menggeser lirik lebih cepat (tampil lebih awal).
+    """
+    offset_ms = 0
+    for line in lines:
+        m = OFFSET_TAG_PATTERN.match(line.strip())
+        if m:
+            try:
+                offset_ms = int(m.group(1))
+            except ValueError:
+                pass
+    return offset_ms
+
+
+def format_lrc_offset_tag(offset_ms: int) -> str:
+    """Memformat tag [offset:+/-ms] dengan tanda eksplisit agar konsisten saat ditulis ulang."""
+    val = int(round(offset_ms))
+    return f"[offset:+{val}]" if val >= 0 else f"[offset:{val}]"
+
+
+def apply_lrc_offset(seconds: float, offset_ms: int) -> float:
+    """Menerapkan offset LRC ke timestamp detik (positif = lebih awal, negatif = lebih lambat)."""
+    return max(0.0, seconds - (offset_ms / 1000.0))
 
 
 def parse_detik(ts_str: str) -> Optional[float]:
@@ -115,6 +236,28 @@ def hitung_kecepatan_vokal(daftar_waktu_dan_teks: List[Tuple[Optional[float], st
     return max(16.0, min(30.0, median_laju))
 
 
+def compute_actual_chars_per_sec(
+    daftar_waktu_dan_teks: List[Tuple[Optional[float], str]]
+) -> Optional[float]:
+    """
+    Menghitung kepadatan karakter aktual (kar/dtk) langsung dari isi lirik bersih
+    dibagi rentang durasi timestamp aktif tanpa clamping buatan ke 16.0.
+    Mengembalikan None bila durasi aktif tidak tersedia.
+    """
+    valid = [(float(t), WORD_TS_PATTERN.sub("", txt).strip()) for t, txt in daftar_waktu_dan_teks if t is not None and txt]
+    valid = [(t, txt) for t, txt in valid if txt]
+    if len(valid) < 2:
+        return None
+    valid.sort(key=lambda x: x[0])
+    active_span = valid[-1][0] - valid[0][0]
+    if active_span < 1.0:
+        return None
+    total_chars = sum(len(re.sub(r"\s+", " ", txt).strip()) for _, txt in valid[:-1])
+    if total_chars <= 0:
+        return None
+    return total_chars / active_span
+
+
 def hitung_durasi_baris(
     teks_bersih: str,
     t_start: float,
@@ -140,6 +283,7 @@ def sisipkan_timestamp_kata(
     is_baris_terakhir: bool = False,
     paksa_hitung_ulang: bool = True,
     profile: LRCProfile = "bilingual_lengkap",
+    include_closing_word_tag: Optional[bool] = None,
 ) -> str:
     """
     Menyisipkan timestamp kata sesuai profil output LRC.
@@ -167,18 +311,20 @@ def sisipkan_timestamp_kata(
     waktu_sekarang = max(0.0, t_start)
 
     hasil_kata: List[str] = []
+    prev_written = max(0.0, t_start)
     for idx, (kata, b) in enumerate(zip(kata_list, bobot)):
-        if profile_name == "karaoke_bersih" and idx > 0:
-            waktu_sekarang = max(waktu_sekarang, t_start)
+        waktu_sekarang = max(waktu_sekarang, t_start, prev_written)
         hasil_kata.append(f"{format_kata_ts(waktu_sekarang)}{kata}")
+        prev_written = waktu_sekarang
         next_time = waktu_sekarang + durasi * (b / total_bobot)
         if profile_name == "karaoke_bersih":
             next_time = max(next_time, waktu_sekarang + 0.02)
-        waktu_sekarang = next_time
+        waktu_sekarang = max(next_time, prev_written)
 
-    if profile_name == "bilingual_lengkap":
-        hasil_kata[-1] = f"{hasil_kata[-1]}{format_kata_ts(waktu_sekarang)}"
-    elif profile_name == "karaoke_bersih":
+    emit_close = include_closing_word_tag
+    if emit_close is None:
+        emit_close = (profile_name == "bilingual_lengkap")
+    if emit_close:
         end_time = max(waktu_sekarang, t_start + 0.02)
         hasil_kata[-1] = f"{hasil_kata[-1]}{format_kata_ts(end_time)}"
     return " ".join(hasil_kata)
@@ -390,7 +536,7 @@ def inspect_lrc_file(lrc_path: str, backup_mgr: BackupManager, base_folder: str)
                 sampel.append((parse_detik(ts), polos))
                 teks_gabungan.append(polos)
 
-    kecepatan = hitung_kecepatan_vokal(sampel)
+    kecepatan_aktual = compute_actual_chars_per_sec(sampel)
     lang = deteksi_bahasa_teks_cepat("\n".join(teks_gabungan))
     bilingual = sudah_bilingual(lines)
     backup_path = backup_mgr.get_backup_path(lrc_path, base_folder)
@@ -410,8 +556,12 @@ def inspect_lrc_file(lrc_path: str, backup_mgr: BackupManager, base_folder: str)
         "filename": os.path.basename(lrc_path),
         "media_path": audio_path or "",
         "media_status": media_status,
-        "lang_tempo": f"{lang} • ~{kecepatan:.1f} kar/dtk",
-        "tempo_val": f"{kecepatan:.1f}",
+        "lang_tempo": (
+            f"{lang} • {kecepatan_aktual:.1f} kar/dtk"
+            if kecepatan_aktual is not None
+            else f"{lang} • —"
+        ),
+        "tempo_val": f"{kecepatan_aktual:.1f}" if kecepatan_aktual is not None else "0",
         "status": status,
         "repair_reason": alasan_repair,
         "has_backup": "1" if os.path.exists(backup_path) else "0",
@@ -474,6 +624,9 @@ def scan_lyrics_directory(
             if filter_q and filter_q not in full.lower():
                 continue
 
+            low_name = fname.lower()
+            if low_name.endswith((".tmp", ".part", ".bak")) or ".bak." in low_name or ".restore." in low_name:
+                continue
             stem, ext = os.path.splitext(fname)
             ext_lower = ext.lower()
             if ext_lower == ".lrc":
@@ -554,7 +707,7 @@ class LRCEngine:
                 self.backup_manager.atomic_write_lines(
                     lrc_path,
                     [ln + "\n" for ln in output_lines],
-                    encoding=enc,
+                    encoding="utf-8",
                     base_folder=base_folder,
                     create_backup=create_backup,
                 )
@@ -576,6 +729,7 @@ class LRCEngine:
         meta_header: List[str] = []
         entri_lirik: List[Tuple[Optional[float], str, str, str]] = []
 
+        offset_ms = parse_lrc_offset_ms(lines)
         for line in lines:
             clean = line.strip()
             m = LINE_PATTERN.match(clean)
@@ -584,10 +738,20 @@ class LRCEngine:
                 teks_asli = VOCAL_PREFIX_PATTERN.sub("", m.group(2).strip()).strip()
                 teks_bersih = WORD_TS_PATTERN.sub("", teks_asli).strip()
                 for mm, ss, xx in semua_ts:
-                    ts_tunggal = f"[{mm}:{ss}.{xx}]"
-                    t_detik = parse_detik(ts_tunggal)
+                    ts_raw = f"[{mm}:{ss}.{xx}]"
+                    t_raw = parse_detik(ts_raw)
+                    if t_raw is not None and offset_ms != 0:
+                        t_detik = apply_lrc_offset(t_raw, offset_ms)
+                        ts_tunggal = format_baris_ts(t_detik)
+                    else:
+                        t_detik = t_raw
+                        ts_tunggal = ts_raw
                     entri_lirik.append((t_detik, ts_tunggal, teks_asli, teks_bersih))
             elif clean and clean.startswith("["):
+                if OFFSET_TAG_PATTERN.match(clean):
+                    # Offset sudah diaplikasikan langsung ke timestamp baris, reset ke 0
+                    # agar pemutar tidak menerapkan offset dua kali.
+                    continue
                 meta_header.append(clean)
 
         entri_lirik.sort(key=lambda x: (x[0] is None, x[0] if x[0] is not None else 0.0))
@@ -684,7 +848,7 @@ class LRCEngine:
         self.backup_manager.atomic_write_lines(
             lrc_path,
             baru,
-            encoding=enc,
+            encoding="utf-8",
             base_folder=base_folder,
             create_backup=create_backup,
         )
@@ -827,7 +991,7 @@ class LRCEngine:
         self.backup_manager.atomic_write_lines(
             lrc_path,
             baru,
-            encoding=enc,
+            encoding="utf-8",
             base_folder=base_folder,
             create_backup=create_backup,
         )

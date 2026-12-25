@@ -8,8 +8,35 @@ dihentikan aman, kernel OS langsung mengembalikan 100% arena memori
 from __future__ import annotations
 
 import multiprocessing as mp
+import os
 import queue
+import signal
+import subprocess
 from typing import Callable, Dict, List, Optional
+
+
+def terminate_process_tree(pid: int, force: bool = False) -> None:
+    """Menghentikan seluruh process tree (termasuk child ffmpeg) secara bersih."""
+    if not pid or pid <= 0:
+        return
+    if os.name == "nt":
+        args = ["taskkill", "/T", "/PID", str(pid)]
+        if force:
+            args.insert(1, "/F")
+        try:
+            subprocess.run(args, capture_output=True, timeout=5)
+        except Exception:
+            pass
+    else:
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        try:
+            pgid = os.getpgid(pid)
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
 
 
 def _default_group_entry(
@@ -17,6 +44,11 @@ def _default_group_entry(
     payload: Dict[str, object],
     event_q: "mp.Queue",
 ) -> None:
+    if os.name != "nt":
+        try:
+            os.setsid()
+        except OSError:
+            pass
     try:
         result = task_fn(payload, event_q)
         event_q.put({"type": "done", "result": result})
@@ -48,8 +80,8 @@ def run_in_spawn_subprocess(
         while True:
             if stop_check is not None and stop_check() and not stopped:
                 stopped = True
-                if proc.is_alive():
-                    proc.terminate()
+                if proc.is_alive() and proc.pid:
+                    terminate_process_tree(proc.pid, force=False)
                 final_msg = {"type": "stopped", "message": "Dihentikan aman oleh pengguna"}
                 break
 
@@ -79,8 +111,8 @@ def run_in_spawn_subprocess(
     finally:
         if proc.is_alive():
             proc.join(timeout=terminate_timeout)
-            if proc.is_alive():
-                proc.kill()
+            if proc.is_alive() and proc.pid:
+                terminate_process_tree(proc.pid, force=True)
                 proc.join(timeout=1.0)
         else:
             proc.join(timeout=0.5)

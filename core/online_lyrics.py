@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import threading
 import time
+import unicodedata
 from typing import Callable, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -50,6 +51,39 @@ _BRACKET_NOISE_RE = re.compile(
 _FEAT_RE = re.compile(r"\s*[\(\[]?\b(?:feat|ft|featuring)\.?\s+[^)\]]+[\)\]]?", re.IGNORECASE)
 _MULTISPACE_RE = re.compile(r"\s+")
 
+# Penanda versi yang membedakan rekaman (studio vs live/remix/acoustic/dll.)
+_VERSION_TAG_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
+    ("live", re.compile(r"\blive(?:\s+(?:at|from|in|version|session|performance))?\b", re.IGNORECASE)),
+    ("acoustic", re.compile(r"\bacoustic\b", re.IGNORECASE)),
+    ("remix", re.compile(r"\b(?:remix|rmx|flip|bootleg|mashup)\b", re.IGNORECASE)),
+    ("cover", re.compile(r"\bcover\b", re.IGNORECASE)),
+    ("slowed", re.compile(r"\bslowed\b", re.IGNORECASE)),
+    ("reverb", re.compile(r"\breverb\b", re.IGNORECASE)),
+    ("sped_up", re.compile(r"\b(?:sped\s*up|speed\s*up|nightcore)\b", re.IGNORECASE)),
+    ("radio_edit", re.compile(r"\bradio\s+edit\b", re.IGNORECASE)),
+    ("extended", re.compile(r"\bextended(?:\s+(?:mix|version|cut))?\b", re.IGNORECASE)),
+    ("instrumental", re.compile(r"\b(?:instrumental|karaoke|off\s+vocal)\b", re.IGNORECASE)),
+]
+_VERSION_STRIP_RE = re.compile(
+    r"[\(\[]\s*(?:live(?:\s+[^\)\]]*)?|acoustic(?:\s+[^\)\]]*)?|"
+    r"remix|rmx|cover(?:\s+[^\)\]]*)?|slowed(?:\s*\+?\s*reverb)?|"
+    r"reverb|sped\s*up|speed\s*up|nightcore|radio\s+edit|"
+    r"extended(?:\s+(?:mix|version|cut))?|instrumental|karaoke|off\s+vocal|"
+    r"official(?:\s+(?:music|lyric|lyrics|audio|video))*|music\s+video)\s*[\)\]]",
+    re.IGNORECASE,
+)
+_SECTION_MARKER_RE = re.compile(
+    r"^\s*\[\s*(?:verse|chorus|pre-?chorus|post-?chorus|bridge|intro|outro|hook|refrain|rap|solo|interlude|instrumental|break|part|ending|spoken|skit)[^\]]*\]\s*$",
+    re.IGNORECASE,
+)
+_REPEAT_MARKER_RE = re.compile(r"[\(\[]\s*(?:x\s*\d+|\d+\s*x)\s*[\)\]]", re.IGNORECASE)
+_CREDIT_LINE_RE = re.compile(
+    r"^\s*(?:written|composed|produced|lyrics|music|arranged|mixed|mastered|performed)\s*(?:by|:)",
+    re.IGNORECASE,
+)
+_URL_LINE_RE = re.compile(r"(?:https?://|www\.)", re.IGNORECASE)
+_WORD_TOK_RE = re.compile(r"[a-zA-ZÀ-ÿ0-9']+")
+
 CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "synclingo")
 DEFAULT_NEG_CACHE_PATH = os.path.join(CONFIG_DIR, "lrclib_negative_cache.json")
 
@@ -79,9 +113,102 @@ class LRCLibMatch:
     score: float = 1.0
 
 
+def extract_version_tags(text: str) -> frozenset[str]:
+    """Mengekstrak penanda versi rekaman (live, acoustic, remix, cover, slowed, dll.)."""
+    raw = text or ""
+    found = set()
+    for tag, pat in _VERSION_TAG_PATTERNS:
+        if pat.search(raw):
+            found.add(tag)
+    return frozenset(found)
+
+
+def split_core_title_and_versions(text: str) -> Tuple[str, frozenset[str]]:
+    """Memisahkan judul inti dari penanda versi agar studio tidak tertukar dengan live/remix."""
+    versions = extract_version_tags(text)
+    core = (text or "").replace("_", " ").strip()
+    core = _TRACK_PREFIX_RE.sub("", core)
+    core = _VERSION_STRIP_RE.sub("", core)
+    core = _BRACKET_NOISE_RE.sub("", core)
+    core = _FEAT_RE.sub("", core)
+    core = _MULTISPACE_RE.sub(" ", core).strip(" -–—")
+    return core, versions
+
+
+def versions_compatible(query_versions: frozenset[str], candidate_versions: frozenset[str]) -> bool:
+    """
+    Menolak kandidat yang berbeda versi secara tidak kompatibel:
+    - studio (kosong) tidak boleh otomatis memilih live/remix/cover/slowed/reverb/sped_up/instrumental
+    - live/remix/dll. tidak boleh otomatis memilih studio atau versi lain
+    """
+    # radio_edit / extended boleh dibedakan ketat juga
+    return query_versions == candidate_versions
+
+
+def clean_lyric_metadata_lines(text: str) -> str:
+    """
+    Membersihkan baris non-lirik (kredit penulis lagu, produser, URL, penanda [Verse 1]/[Chorus],
+    dan pengulangan (x2)) sebelum teks masuk ke tahap forced alignment.
+    """
+    cleaned_lines: List[str] = []
+    for raw_line in (text or "").replace("\r\n", "\n").replace("\r", "\n").splitlines():
+        line = raw_line.replace("\u200b", "").strip()
+        if not line:
+            continue
+        if _SECTION_MARKER_RE.match(line):
+            continue
+        if _CREDIT_LINE_RE.match(line):
+            continue
+        if _URL_LINE_RE.search(line):
+            continue
+        # Pertahankan tag metadata LRC seperti [ti:...], [ar:...], [offset:...]
+        if re.fullmatch(r"\[[a-zA-Z]+:[^\]]*\]", line):
+            continue
+        line = _REPEAT_MARKER_RE.sub("", line).strip()
+        line = _MULTISPACE_RE.sub(" ", line).strip()
+        if line:
+            cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
+
+
+def verify_lyrics_against_transcript(
+    candidate_lyrics: str,
+    transcript_sample: str,
+    min_overlap: float = 0.25,
+) -> Tuple[bool, float]:
+    """
+    Memverifikasi kecocokan teks kandidat lirik online terhadap sampel transkripsi audio singkat
+    menggunakan kombinasi token overlap dan fuzzy SequenceMatcher.
+    """
+    cand_clean = clean_lyric_metadata_lines(
+        LINE_PATTERN.sub("", WORD_TS_PATTERN.sub("", candidate_lyrics or ""))
+    )
+    sample_clean = (transcript_sample or "").strip()
+    cand_tokens = [t.lower() for t in _WORD_TOK_RE.findall(cand_clean)]
+    sample_tokens = [t.lower() for t in _WORD_TOK_RE.findall(sample_clean)]
+    if not cand_tokens or not sample_tokens:
+        return False, 0.0
+
+    cand_set = set(cand_tokens)
+    sample_set = set(sample_tokens)
+    token_overlap = len(cand_set & sample_set) / max(1, len(sample_set))
+    fuzzy_best = 0.0
+    sample_joined = " ".join(sample_tokens[:40])
+    cand_joined = " ".join(cand_tokens)
+    if sample_joined and cand_joined:
+        fuzzy_best = SequenceMatcher(None, sample_joined, cand_joined[: max(len(sample_joined) * 3, 200)]).ratio()
+    score = max(token_overlap, 0.6 * token_overlap + 0.4 * fuzzy_best)
+    return score >= min_overlap, score
+
+
+def normalize_unicode_nfc(text: str) -> str:
+    """Normalisasi teks Unicode ke bentuk NFC (aman untuk kanji/kana, Hangul, Sirilik)."""
+    return unicodedata.normalize("NFC", text or "")
+
+
 def clean_title_text(text: str, strip_feat: bool = False) -> str:
     """Membersihkan teks judul/artis dari prefiks nomor track dan tag audio umum."""
-    value = (text or "").replace("_", " ").strip()
+    value = normalize_unicode_nfc(text).replace("_", " ").strip()
     value = _TRACK_PREFIX_RE.sub("", value)
     value = _BRACKET_NOISE_RE.sub("", value)
     if strip_feat:
@@ -341,7 +468,7 @@ class LRCLibClient:
             return LRCLibMatch(
                 kind="plain",
                 synced_lyrics="",
-                plain_lyrics=plain.replace("\u200b", "").strip(),
+                plain_lyrics=clean_lyric_metadata_lines(plain),
                 track_name=str(entry.get("trackName") or ""),
                 artist_name=str(entry.get("artistName") or ""),
                 album_name=str(entry.get("albumName") or ""),
@@ -360,9 +487,18 @@ class LRCLibClient:
                 continue
             cand_title = str(entry.get("trackName") or "")
             cand_artist = str(entry.get("artistName") or "")
+            cand_album = str(entry.get("albumName") or "")
             cand_dur = float(entry.get("duration") or 0.0)
 
-            title_sim = _similarity(query.title, cand_title)
+            q_core, q_versions = split_core_title_and_versions(query.title)
+            c_core, c_versions = split_core_title_and_versions(cand_title)
+            if not c_versions and cand_album:
+                # Jangan menandai studio album sebagai live, hanya tangkap versi eksplisit
+                c_versions = extract_version_tags(cand_album)
+            if not versions_compatible(q_versions, c_versions):
+                continue
+
+            title_sim = _similarity(q_core or query.title, c_core or cand_title)
             if title_sim < 0.72:
                 continue
 
@@ -376,9 +512,14 @@ class LRCLibClient:
 
             if query.duration_sec > 0 and cand_dur > 0:
                 diff = abs(query.duration_sec - cand_dur)
-                if diff > max(self.duration_tolerance_sec * 2.0, 6.0):
+                is_synced = bool(str(entry.get("syncedLyrics") or "").strip())
+                tol = self.duration_tolerance_sec
+                if is_synced:
+                    if diff > tol:
+                        continue
+                elif diff > max(tol * 2.0, 6.0):
                     continue
-                score += max(0.0, 1.0 - (diff / 6.0)) * 0.15
+                score += max(0.0, 1.0 - (diff / max(tol, 1.0))) * 0.15
 
             match = self._entry_to_match(entry, source="lrclib_search", score=score)
             if match is None:
@@ -422,7 +563,11 @@ class LRCLibClient:
             )
             if isinstance(payload, dict):
                 cand_dur = float(payload.get("duration") or 0.0)
-                if cand_dur <= 0 or abs(cand_dur - query.duration_sec) <= self.duration_tolerance_sec:
+                _, q_versions = split_core_title_and_versions(query.title)
+                _, c_versions = split_core_title_and_versions(str(payload.get("trackName") or ""))
+                if versions_compatible(q_versions, c_versions) and (
+                    cand_dur <= 0 or abs(cand_dur - query.duration_sec) <= self.duration_tolerance_sec
+                ):
                     match = self._entry_to_match(payload, source="lrclib_get", score=1.0)
                     if match is not None:
                         return match

@@ -16,6 +16,8 @@ import subprocess
 from datetime import datetime
 from typing import Dict, Optional
 
+from ..core.gpu_aligner import clean_external_process_env
+
 from PySide6.QtCore import (
     QEasingCurve,
     Property,

@@ -365,6 +365,8 @@ def probe_media_streams(video_path: str, timeout: float = 8.0) -> Dict[str, obje
                 )
                 sub_idx += 1
             elif codec_type == "audio":
+                disposition = st.get("disposition", {}) or {}
+                is_default = "1" if int(disposition.get("default", 0) or 0) == 1 else "0"
                 audios.append(
                     {
                         "audio_index": str(audio_idx),
@@ -372,6 +374,7 @@ def probe_media_streams(video_path: str, timeout: float = 8.0) -> Dict[str, obje
                         "codec": codec,
                         "lang": lang,
                         "title": title,
+                        "default": is_default,
                     }
                 )
                 audio_idx += 1
@@ -392,6 +395,138 @@ def probe_audio_tracks(video_path: str) -> List[Dict[str, str]]:
     """Memeriksa daftar trek audio di dalam file video via ffprobe."""
     info = probe_media_streams(video_path)
     return list(info.get("audio_tracks", []))  # type: ignore[arg-type]
+
+
+def select_best_audio_track(
+    audio_tracks: List[Dict[str, str]],
+    preferred_lang: str = "",
+) -> int:
+    """
+    Memilih indeks trek audio secara deterministik untuk kontainer multi-track:
+    1. Cocok bahasa + ditandai default
+    2. Cocok bahasa
+    3. Ditandai default
+    4. Indeks 0 sebagai fallback aman
+    """
+    if not audio_tracks:
+        return 0
+    pref = (preferred_lang or "").strip().lower()
+    lang_aliases = {pref} if pref else set()
+    if pref in ("id", "ind"):
+        lang_aliases = {"id", "ind", "indonesian"}
+    elif pref in ("en", "eng"):
+        lang_aliases = {"en", "eng", "english"}
+    elif pref in ("ja", "jpn"):
+        lang_aliases = {"ja", "jpn", "japanese"}
+
+    def _rank(item: Tuple[int, Dict[str, str]]) -> Tuple[int, int, int]:
+        pos, tr = item
+        lang = str(tr.get("lang", "") or "").lower()
+        is_def = 1 if str(tr.get("default", "0")) == "1" else 0
+        lang_match = 1 if (lang_aliases and lang in lang_aliases) else 0
+        idx = int(tr.get("audio_index", pos) or pos)
+        return (-lang_match, -is_def, idx)
+
+    best_pos, best_tr = sorted(enumerate(audio_tracks), key=_rank)[0]
+    try:
+        return int(best_tr.get("audio_index", best_pos))
+    except (TypeError, ValueError):
+        return best_pos
+
+
+def build_ffmpeg_audio_extract_cmd(
+    ffmpeg_path: str,
+    media_path: str,
+    output_wav: str,
+    start_sec: float = 0.0,
+    duration_sec: Optional[float] = None,
+    audio_track_index: int = 0,
+) -> List[str]:
+    """
+    Menyusun perintah ffmpeg untuk ekstraksi PCM mono 16 kHz dengan reset start PTS
+    (aresample=async=1:first_pts=0) agar video VFR maupun non-zero start PTS tidak drift.
+    """
+    cmd = [
+        ffmpeg_path,
+        "-y",
+        "-nostats",
+        "-loglevel",
+        "error",
+    ]
+    if start_sec > 0:
+        cmd.extend(["-ss", f"{start_sec:.3f}"])
+    cmd.extend(["-i", media_path])
+    if duration_sec is not None and duration_sec > 0:
+        cmd.extend(["-t", f"{duration_sec:.3f}"])
+    cmd.extend([
+        "-map", f"0:a:{max(0, int(audio_track_index))}",
+        "-vn",
+        "-af", "aresample=async=1:first_pts=0",
+        "-avoid_negative_ts", "make_zero",
+        "-ac", "1",
+        "-ar", "16000",
+        "-c:a", "pcm_s16le",
+        output_wav,
+    ])
+    return cmd
+
+
+def format_ass_timestamp(seconds: float) -> str:
+    """Memformat detik ke 'H:MM:SS.cc' (pemisah titik) sesuai standar ASS v4+."""
+    total_cs = max(0, int(round(seconds * 100)))
+    hours, rem = divmod(total_cs, 360000)
+    minutes, rem = divmod(rem, 6000)
+    secs, centis = divmod(rem, 100)
+    return f"{hours}:{minutes:02d}:{secs:02d}.{centis:02d}"
+
+
+def format_ass_karaoke_line(
+    start_sec: float,
+    end_sec: float,
+    words: List[Tuple[str, float, float]],
+    tag: str = "kf",
+    style: str = "Default",
+    layer: int = 0,
+) -> str:
+    r"""
+    Membentuk baris Dialogue ASS karaoke dengan jumlah sentidetik (\kf / \k)
+    yang tepat sama dengan selisih (End - Start) dalam sentidetik.
+    """
+    s_cs = max(0, int(round(start_sec * 100)))
+    e_cs = max(s_cs + 1, int(round(end_sec * 100)))
+    total_cs = e_cs - s_cs
+    ktag = "k" if tag == "k" else "kf"
+
+    clean_words = [(w.strip(), float(ws), float(we)) for w, ws, we in words if w and w.strip()]
+    if not clean_words:
+        return ""
+
+    raw_durs = [max(1, int(round(max(0.01, we - ws) * 100))) for _, ws, we in clean_words]
+    if len(raw_durs) == 1:
+        adj_durs = [total_cs]
+    else:
+        raw_sum = sum(raw_durs)
+        scaled = [max(1, int(round(d * total_cs / raw_sum))) for d in raw_durs[:-1]]
+        remainder = total_cs - sum(scaled)
+        if remainder < 1:
+            # Kurangi dari segmen terpanjang agar tetap >= 1 cs per kata
+            deficit = 1 - remainder
+            for i in sorted(range(len(scaled)), key=lambda idx: scaled[idx], reverse=True):
+                can_take = scaled[i] - 1
+                take = min(can_take, deficit)
+                scaled[i] -= take
+                deficit -= take
+                if deficit <= 0:
+                    break
+            remainder = total_cs - sum(scaled)
+        adj_durs = scaled + [max(1, remainder)]
+
+    parts = [f"{{\\{ktag}{dur}}}{word}" for (word, _, _), dur in zip(clean_words, adj_durs)]
+    text = " ".join(parts)
+    return (
+        f"Dialogue: {layer},{format_ass_timestamp(s_cs / 100.0)},"
+        f"{format_ass_timestamp(e_cs / 100.0)},{style},,0,0,0,,{text}"
+    )
 
 
 def extract_subtitle_track(
@@ -833,10 +968,18 @@ class SRTEngine:
             peta_terj = dict(zip(valid_indices, hasil))
 
         output_blocks: List[str] = []
-        for idx, (nomor_urut, tc_start, tc_end, tc_extra, _) in enumerate(blocks):
-            s_sec, e_sec = clamp_subtitle_duration(
-                parse_srt_seconds(tc_start), parse_srt_seconds(tc_end), 1.0, 6.0
-            )
+        prev_end_sec = 0.0
+        for seq_num, (idx, (_nomor_urut, tc_start, tc_end, tc_extra, _)) in enumerate(enumerate(blocks), 1):
+            raw_s = parse_srt_seconds(tc_start)
+            raw_e = parse_srt_seconds(tc_end)
+            if raw_s < prev_end_sec:
+                raw_s = prev_end_sec
+            if raw_e <= raw_s:
+                raw_e = raw_s + 1.0
+            s_sec, e_sec = clamp_subtitle_duration(raw_s, raw_e, 1.0, 6.0)
+            if e_sec <= s_sec:
+                e_sec = s_sec + 0.001
+            prev_end_sec = e_sec
             timecode = f"{format_srt_seconds(s_sec)} --> {format_srt_seconds(e_sec)}{tc_extra}"
             asli_wrapped = wrap_subtitle_lines(
                 dialog_asli_list[idx], max_chars=max_chars_per_line, max_lines=2
@@ -855,13 +998,13 @@ class SRTEngine:
             else:
                 blok_teks = asli_wrapped
 
-            output_blocks.append(f"{nomor_urut}\n{timecode.strip()}\n{blok_teks}\n")
+            output_blocks.append(f"{seq_num}\n{timecode.strip()}\n{blok_teks}\n")
 
         hasil_akhir = "\n".join(output_blocks) + "\n"
         self.backup_manager.atomic_write_text(
             srt_path,
             hasil_akhir,
-            encoding=enc,
+            encoding="utf-8",
             base_folder=base_folder,
             create_backup=create_backup,
         )
@@ -948,7 +1091,7 @@ class SRTEngine:
         self.backup_manager.atomic_write_lines(
             ass_path,
             baru,
-            encoding=enc,
+            encoding="utf-8",
             base_folder=base_folder,
             create_backup=create_backup,
         )

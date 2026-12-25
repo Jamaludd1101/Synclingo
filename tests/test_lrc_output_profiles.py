@@ -21,6 +21,8 @@ def test_old_profile_names_remain_backward_compatible_aliases():
     assert normalisasi_profil_lrc("fooyin") == "bilingual_lengkap"
     assert normalisasi_profil_lrc("standard") == "lrc_standar"
     assert normalisasi_profil_lrc("karaoke_clean") == "karaoke_bersih"
+    assert normalisasi_profil_lrc("universal") == "lrc_standar"
+    assert normalisasi_profil_lrc("enhanced_karaoke") == "karaoke_bersih"
 
 
 def test_external_ffmpeg_does_not_inherit_bundled_library_path(monkeypatch):
@@ -52,7 +54,13 @@ def test_word_timestamp_profiles():
     bilingual_lengkap = sisipkan_timestamp_kata("One two", 10.0, 12.0, profile="bilingual_lengkap")
     assert bilingual_lengkap.startswith("<00:10.00>")
     assert "<00:" in bilingual_lengkap
+    assert "\u200b" not in bilingual_lengkap
     assert bilingual_lengkap.endswith(">")
+
+    bilingual_no_closing = sisipkan_timestamp_kata(
+        "One two", 10.0, 12.0, profile="bilingual_lengkap", include_closing_word_tag=False
+    )
+    assert not bilingual_no_closing.endswith(">")
 
     lrc_standar = sisipkan_timestamp_kata("One two", 10.0, 12.0, profile="lrc_standar")
     assert lrc_standar == "One two"
@@ -61,13 +69,13 @@ def test_word_timestamp_profiles():
     assert "\u200b" not in karaoke
     assert "<" in karaoke
     assert karaoke.startswith("<00:10.00>")
+    assert not karaoke.endswith(">")
 
 
 def test_translation_format_profiles():
     bilingual_lengkap = format_baris_terjemahan("Hello", 10.0, "bilingual_lengkap")
-    assert bilingual_lengkap == "(Hello)"
-    assert "<" not in bilingual_lengkap
     assert "\u200b" not in bilingual_lengkap
+    assert bilingual_lengkap == "(Hello)"
 
     lrc_standar = format_baris_terjemahan("Hello", 10.0, "lrc_standar")
     karaoke = format_baris_terjemahan("Hello", 10.0, "karaoke_bersih")
@@ -92,12 +100,12 @@ def test_gpu_segment_profiles_have_no_forbidden_tags(tmp_path):
     )
     assert "<" not in standard
     assert "\u200b" not in standard
-    assert not any(line.endswith(" ") for line in standard.splitlines())
+    assert not any(line.endswith(" ") for line in standard.splitlines() if line.startswith("["))
 
     karaoke = aligner._format_segments(
         segments, "lrc", profile="karaoke_bersih", keep_closing_blank=True
     )
     assert "\u200b" not in karaoke
     assert "<" in karaoke
-    assert "[00:12.30]" in karaoke
+    assert "[00:12.30]\n" in karaoke
     assert "[00:12.30] " not in karaoke

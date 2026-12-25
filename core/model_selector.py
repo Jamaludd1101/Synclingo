@@ -229,6 +229,7 @@ def select_whisper_model(
     *,
     chars_per_sec: float | None = None,
     mode: str = "auto",
+    available_vram_mb: int | None = None,
 ) -> ModelDecision:
     """
     Pilih model Whisper optimal untuk RTX 3050 (4 GB VRAM) memakai kuantisasi int8_float16.
@@ -316,7 +317,20 @@ def select_whisper_model(
             genre=genre_text,
         )
 
-    # 5. Default ringan untuk vokal normal
+    # 5. Prioritas akurasi untuk vokal bernyanyi (nada panjang, vibrato, falsetto)
+    #    bila kapasitas VRAM/memori diketahui mencukupi (>= 3500 MiB)
+    if available_vram_mb is not None and available_vram_mb >= 3500:
+        return ModelDecision(
+            model=MODEL_TURBO,
+            compute_type=DEFAULT_COMPUTE_TYPE,
+            strict_vad=False,
+            reason=f"Konten musik bernyanyi dengan VRAM cukup ({available_vram_mb} MiB >= 3500 MiB)",
+            has_embedded_lyrics=has_embedded_lyrics,
+            musicbrainz_track_id=mb_track_id,
+            genre=genre_text,
+        )
+
+    # 6. Default ringan untuk vokal normal
     mb_note = " (tag MusicBrainz terbaca)" if mb_track_id else " (tanpa tag MusicBrainz)"
     return ModelDecision(
         model=MODEL_SMALL,

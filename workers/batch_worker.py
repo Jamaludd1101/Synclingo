@@ -23,6 +23,7 @@ from ..core.library_index import (
     get_file_signature,
     load_library_cache,
     save_library_cache,
+    validate_output_file_on_disk,
 )
 from ..core.lrc_engine import (
     AUDIO_EXTENSIONS,
@@ -41,7 +42,14 @@ from ..core.srt_engine import (
     VIDEO_EXTENSIONS,
     SRTEngine,
     extract_softsub_only,
+    probe_audio_tracks,
     scan_movie_directory,
+    select_best_audio_track,
+)
+from ..core.online_lyrics import DEFAULT_NEG_CACHE_PATH, LRCLibClient
+from ..core.online_subtitles import (
+    DEFAULT_NEG_CACHE_PATH as DEFAULT_OS_NEG_CACHE_PATH,
+    OpenSubtitlesClient,
 )
 
 READY_STATUSES = {STATUS_NO_TEXT, STATUS_READY_SHORT, "Belum Ada Teks (Siap Generate)", "Ready to Generate"}
@@ -71,6 +79,7 @@ class ScanDirectoryWorker(QThread):
             os.path.expanduser(subtitle_folder.strip()) if subtitle_folder else ""
         )
         self._stop_event = threading.Event()
+        self._job_counter = 0
 
     def request_safe_stop(self) -> None:
         self._stop_event.set()
@@ -208,6 +217,7 @@ class BatchProcessWorker(QThread):
         self.srt_engine = srt_engine
         self.gpu_aligner = gpu_aligner
         self._stop_event = threading.Event()
+        self._job_counter = 0
 
     def request_safe_stop(self) -> None:
         """Meminta penghentian aman setelah file/chunk yang sedang ditulis selesai."""
@@ -382,7 +392,8 @@ class BatchProcessWorker(QThread):
         )
         extract_embedded = bool(self.config.get("extract_embedded", True))
         max_chars_per_line = int(self.config.get("max_chars_per_line", 42))
-        audio_track_index = int(self.config.get("audio_track_index", 0) or 0)
+        raw_audio_track = self.config.get("audio_track_index", 0)
+        audio_track_index = int(raw_audio_track if raw_audio_track is not None else 0)
         model_overrides: Dict[str, str] = dict(self.config.get("model_overrides", {}) or {})
 
         active_backup_mgr = (
@@ -543,11 +554,17 @@ class BatchProcessWorker(QThread):
                                 self.log_emitted.emit(
                                     f"[LRCLIB] Mencari lirik online: {os.path.basename(media_path)}..."
                                 )
+                                self._job_counter += 1
+                                cur_job = (self._job_counter, os.path.abspath(media_path))
                                 lrclib_match = lrclib_client.fetch_for_audio(
                                     audio_path=media_path,
                                     stop_check=self.is_stop_requested,
                                 )
-                                if lrclib_match is not None:
+                                if (
+                                    lrclib_match is not None
+                                    and not self.is_stop_requested()
+                                    and cur_job == (self._job_counter, os.path.abspath(media_path))
+                                ):
                                     if lrclib_match.kind == "synced":
                                         saved_lrc = lrclib_client.save_synced_match(
                                             audio_path=media_path,
@@ -622,6 +639,8 @@ class BatchProcessWorker(QThread):
                                     f"[OPENSUBTITLES] Mencari subtitle online: {os.path.basename(media_path)}..."
                                 )
                                 os_langs = "id,en" if target_lang == "id" else f"{target_lang},en"
+                                self._job_counter += 1
+                                cur_job = (self._job_counter, os.path.abspath(media_path))
                                 saved_sub = opensubtitles_client.fetch_and_save_for_video(
                                     video_path=media_path,
                                     output_path=out_path,
@@ -631,7 +650,11 @@ class BatchProcessWorker(QThread):
                                     create_backup=auto_backup,
                                     stop_check=self.is_stop_requested,
                                 )
-                                if saved_sub:
+                                if (
+                                    saved_sub
+                                    and not self.is_stop_requested()
+                                    and cur_job == (self._job_counter, os.path.abspath(media_path))
+                                ):
                                     if enable_bilingual or target_only:
                                         self.log_emitted.emit(
                                             f"[OPENSUBTITLES -> TERJEMAH] Memproses subtitle: {os.path.basename(saved_sub)}..."
@@ -657,6 +680,12 @@ class BatchProcessWorker(QThread):
                                     self.log_emitted.emit(
                                         f"[INSTRUMENTAL RETRY] {os.path.basename(media_path)}: menjalankan Generate Ulang dengan VAD nonaktif..."
                                     )
+                                eff_audio_idx = audio_track_index
+                                if mode == "movie" and eff_audio_idx < 0:
+                                    eff_audio_idx = select_best_audio_track(
+                                        probe_audio_tracks(media_path),
+                                        preferred_lang=source_lang if source_lang != "auto" else "",
+                                    )
                                 generated = self.gpu_aligner.transcribe_media(
                                     media_path=media_path,
                                     base_folder=base_folder,
@@ -669,7 +698,7 @@ class BatchProcessWorker(QThread):
                                     backup_manager=active_backup_mgr,
                                     stop_check=self.is_stop_requested,
                                     strict_vad=strict_vad,
-                                    audio_track_index=audio_track_index,
+                                    audio_track_index=eff_audio_idx,
                                     resume_partial=not generate_only,
                                     chunk_progress_callback=self.chunk_progress.emit,
                                     vad_enabled=not is_manual_instr_retry,
@@ -677,7 +706,21 @@ class BatchProcessWorker(QThread):
                             if generated:
                                 result_path = generated
                                 digenerate += 1
-                                new_status = "Di-generate Ulang" if is_overwrite else "Generated"
+                                # Validasi ulang dari disk memakai validator tunggal yang sama dengan scan awal
+                                try:
+                                    _dur_sec = float(item.get("duration_sec") or 0.0)
+                                except (TypeError, ValueError):
+                                    _dur_sec = 0.0
+                                disk_check = validate_output_file_on_disk(
+                                    result_path, media_duration_sec=_dur_sec
+                                )
+                                if disk_check.get("valid") == "0":
+                                    new_status = "Perlu Cek"
+                                    self.log_emitted.emit(
+                                        f"[VALIDASI DISK] {os.path.basename(result_path)} -> Perlu Cek ({disk_check.get('repair_reason', '')})"
+                                    )
+                                else:
+                                    new_status = "Di-generate Ulang" if is_overwrite else "Generated"
                                 if item.get("instrumental") == "1" or item.get("status") == "Instrumental":
                                     try:
                                         cache_now = load_library_cache()
@@ -751,7 +794,20 @@ class BatchProcessWorker(QThread):
                             )
                             if res == "OK":
                                 sukses += 1
-                                new_status = "GPU Aligned"
+                                try:
+                                    _dur_sec = float(item.get("duration_sec") or 0.0)
+                                except (TypeError, ValueError):
+                                    _dur_sec = 0.0
+                                disk_check = validate_output_file_on_disk(
+                                    result_path, media_duration_sec=_dur_sec
+                                )
+                                if disk_check.get("valid") == "0":
+                                    new_status = "Perlu Cek"
+                                    self.log_emitted.emit(
+                                        f"[VALIDASI DISK] {os.path.basename(result_path)} -> Perlu Cek ({disk_check.get('repair_reason', '')})"
+                                    )
+                                else:
+                                    new_status = "GPU Aligned"
                             elif res == "SKIPPED":
                                 dilewati += 1
                                 new_status = current_status
@@ -782,7 +838,20 @@ class BatchProcessWorker(QThread):
                             )
                             if changed:
                                 sukses += 1
-                                new_status = "Optimal"
+                                try:
+                                    _dur_sec = float(item.get("duration_sec") or 0.0)
+                                except (TypeError, ValueError):
+                                    _dur_sec = 0.0
+                                disk_check = validate_output_file_on_disk(
+                                    result_path, media_duration_sec=_dur_sec
+                                )
+                                if disk_check.get("valid") == "0":
+                                    new_status = "Perlu Cek"
+                                    self.log_emitted.emit(
+                                        f"[VALIDASI DISK] {os.path.basename(result_path)} -> Perlu Cek ({disk_check.get('repair_reason', '')})"
+                                    )
+                                else:
+                                    new_status = "Optimal"
                             else:
                                 dilewati += 1
                                 new_status = current_status
@@ -801,7 +870,20 @@ class BatchProcessWorker(QThread):
                         )
                         if changed:
                             sukses += 1
-                            new_status = "Optimal"
+                            try:
+                                _dur_sec = float(item.get("duration_sec") or 0.0)
+                            except (TypeError, ValueError):
+                                _dur_sec = 0.0
+                            disk_check = validate_output_file_on_disk(
+                                result_path, media_duration_sec=_dur_sec
+                            )
+                            if disk_check.get("valid") == "0":
+                                new_status = "Perlu Cek"
+                                self.log_emitted.emit(
+                                    f"[VALIDASI DISK] {os.path.basename(result_path)} -> Perlu Cek ({disk_check.get('repair_reason', '')})"
+                                )
+                            else:
+                                new_status = "Optimal"
                             fallback_lines += int(getattr(self.srt_engine, "last_fallback_count", 0))
                         else:
                             dilewati += 1
