@@ -21,6 +21,7 @@ import tempfile
 import time
 from contextlib import nullcontext
 from types import SimpleNamespace
+from .word_matcher import match_line_words
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .backup_manager import BackupManager, decode_text_bytes
@@ -627,6 +628,8 @@ class GPUForcedAligner:
         self.last_error: str = ""
         self.last_status: str = ""
         self.last_audio_error: str = ""
+        self.last_align_used_fallback: bool = False
+        self.last_align_fallback_reason: str = ""
 
     def _log(self, msg: str) -> None:
         if self.log_callback:
@@ -1927,6 +1930,9 @@ class GPUForcedAligner:
                 self._log(f"[HENTI AMAN] {nama} dibatalkan sebelum penulisan.")
                 return "SKIPPED"
 
+            self.last_align_used_fallback = False
+            self.last_align_fallback_reason = ""
+
             peta_baris_kata: Dict[int, List[Tuple[Optional[float], Optional[float], str]]] = {}
             segmen_list = list(hasil_align.segments)
 
@@ -1934,74 +1940,24 @@ class GPUForcedAligner:
                 for idx_entri, seg, teks_baris in zip(indeks_berisi, segmen_list, teks_untuk_align):
                     kata_asli_list = teks_baris.split()
                     kata_seg = list(seg.words)
-                    hasil_kata_baris = []
-                    ptr_s = 0
-
-                    for k_asli in kata_asli_list:
-                        target_norm = norm_kata(k_asli)
-                        kandidat = None
-                        for offset in range(3):
-                            if ptr_s + offset < len(kata_seg):
-                                w_obj = kata_seg[ptr_s + offset]
-                                if not target_norm or norm_kata(w_obj.word) == target_norm:
-                                    kandidat = w_obj
-                                    ptr_s = ptr_s + offset + 1
-                                    break
-                        if kandidat is None and ptr_s < len(kata_seg):
-                            kandidat = kata_seg[ptr_s]
-                            ptr_s += 1
-
-                        if (
-                            kandidat is not None
-                            and kandidat.start is not None
-                            and not math.isnan(float(kandidat.start))
-                        ):
-                            t_w_start = max(0.0, float(kandidat.start) - max(0.0, self.lead_in_sec))
-                            t_w_end = max(t_w_start + 0.05, float(kandidat.end))
-                            hasil_kata_baris.append((t_w_start, t_w_end, k_asli))
-                        else:
-                            hasil_kata_baris.append((None, None, k_asli))
-
+                    hasil_kata_baris, _ = match_line_words(
+                        kata_asli_list, kata_seg, 0, lead_in_sec=self.lead_in_sec, norm_fn=norm_kata, consume_on_miss=True
+                    )
                     peta_baris_kata[idx_entri] = hasil_kata_baris
             else:
                 semua_kata_audio = hasil_align.all_words()
                 ptr = 0
-                total_audio_words = len(semua_kata_audio)
-
                 for idx_entri, teks_baris in zip(indeks_berisi, teks_untuk_align):
                     kata_asli_list = teks_baris.split()
-                    hasil_kata_baris = []
-
-                    for k_asli in kata_asli_list:
-                        target_norm = norm_kata(k_asli)
-                        kandidat = None
-                        for offset in range(3):
-                            if ptr + offset < total_audio_words:
-                                w_obj = semua_kata_audio[ptr + offset]
-                                if not target_norm or norm_kata(w_obj.word) == target_norm:
-                                    kandidat = w_obj
-                                    ptr = ptr + offset + 1
-                                    break
-                        if kandidat is None and ptr < total_audio_words:
-                            kandidat = semua_kata_audio[ptr]
-                            ptr += 1
-
-                        if (
-                            kandidat is not None
-                            and kandidat.start is not None
-                            and not math.isnan(float(kandidat.start))
-                        ):
-                            t_w_start = max(0.0, float(kandidat.start) - max(0.0, self.lead_in_sec))
-                            t_w_end = max(t_w_start + 0.05, float(kandidat.end))
-                            hasil_kata_baris.append((t_w_start, t_w_end, k_asli))
-                        else:
-                            hasil_kata_baris.append((None, None, k_asli))
-
+                    hasil_kata_baris, ptr = match_line_words(
+                        kata_asli_list, semua_kata_audio, ptr, lead_in_sec=self.lead_in_sec, norm_fn=norm_kata, consume_on_miss=False
+                    )
                     peta_baris_kata[idx_entri] = hasil_kata_baris
 
-            baru = [m + "\n" for m in meta_header]
-            baru.append(f"{TAG_MARKER_GPU}\n")
+            baru_isi: List[str] = []
             waktu_selesai_terakhir: Optional[float] = None
+            aligned_lines_count = 0
+            fallback_lines_count = 0
             kecepatan_fallback = hitung_kecepatan_vokal(
                 [(t, teks) for t, _, teks, _ in entri if teks]
             )
@@ -2025,11 +1981,12 @@ class GPUForcedAligner:
                 if i not in peta_baris_kata:
                     if profile in ("lrc_standar", "karaoke_bersih"):
                         asli = WORD_TS_PATTERN.sub("", asli).replace("\u200b", "").strip()
-                    baru.append(f"{ts_orig} {asli}\n" if asli else f"{ts_orig}\n")
+                    baru_isi.append(f"{ts_orig} {asli}\n" if asli else f"{ts_orig}\n")
                     continue
 
                 daftar_kata = peta_baris_kata[i]
                 waktu_valid = [w[0] for w in daftar_kata if w[0] is not None]
+                valid_ratio = (len(waktu_valid) / len(daftar_kata)) if daftar_kata else 0.0
                 t_baris = waktu_valid[0] if waktu_valid else (t_orig or 0.0)
                 t_orig_adj = (
                     max(0.0, t_orig + median_intro_offset) if t_orig is not None else None
@@ -2037,16 +1994,24 @@ class GPUForcedAligner:
                 if prev_line_ts is not None and t_baris < prev_line_ts:
                     t_baris = enforce_monotonic_timestamp(t_baris, prev_line_ts, min_step=0.0)
 
-                if t_orig_adj is not None and abs(t_baris - t_orig_adj) > self.drift_threshold:
+                low_coverage_fallback = valid_ratio < 0.5 and t_orig is not None
+                drift_fallback = (
+                    t_orig_adj is not None and abs(t_baris - t_orig_adj) > self.drift_threshold
+                )
+                if low_coverage_fallback or drift_fallback:
+                    fallback_lines_count += 1
+                    t_fallback = t_orig if t_orig is not None else t_baris
+                    if prev_line_ts is not None and t_fallback < prev_line_ts:
+                        t_fallback = enforce_monotonic_timestamp(t_fallback, prev_line_ts, min_step=0.0)
                     t_next_orig: Optional[float] = None
                     for j in range(i + 1, len(entri)):
                         kandidat = entri[j][0]
-                        if kandidat is not None and kandidat > t_orig:
+                        if kandidat is not None and kandidat > t_fallback:
                             t_next_orig = kandidat
                             break
                     teks_fallback = sisipkan_timestamp_kata(
                         asli,
-                        t_orig,
+                        t_fallback,
                         t_next_orig,
                         kecepatan_vokal=kecepatan_fallback,
                         is_baris_terakhir=(i == idx_terakhir_berisi),
@@ -2054,48 +2019,66 @@ class GPUForcedAligner:
                         profile=profile,
                         include_closing_word_tag=include_closing_word_tag,
                     )
-                    baru.append(f"{ts_orig} {teks_fallback}\n")
+                    ts_fallback = format_baris_ts(t_fallback)
+                    prev_line_ts = t_fallback
+                    baru_isi.append(f"{ts_fallback} {teks_fallback}\n")
                     if enable_bilingual and terjemahan:
-                        translation_ts = ts_orig
-                        baru.append(
-                            f"{translation_ts} {format_baris_terjemahan(terjemahan, t_orig, profile)}\n"
+                        baru_isi.append(
+                            f"{ts_fallback} {format_baris_terjemahan(terjemahan, t_fallback, profile)}\n"
                         )
                     continue
 
+                aligned_lines_count += 1
                 ts_baris = format_baris_ts(t_baris)
                 potongan: List[str] = []
                 previous_word_time: Optional[float] = None
                 for idx_k, (w_start, w_end, k_teks) in enumerate(daftar_kata):
-                    if w_start is not None:
-                        w_start = max(w_start, t_baris)
-                        if profile == "karaoke_bersih" and previous_word_time is not None:
-                            w_start = max(w_start, previous_word_time + 0.02)
-                        if idx_k == len(daftar_kata) - 1 and w_end is not None:
-                            if profile == "karaoke_bersih":
-                                w_end = max(w_end, w_start + 0.02)
-                            if profile == "lrc_standar":
-                                potongan.append(k_teks)
-                            elif profile == "karaoke_bersih" and not include_closing_word_tag:
-                                potongan.append(f"{format_kata_ts(w_start)}{k_teks}")
-                            else:
-                                potongan.append(f"{format_kata_ts(w_start)}{k_teks}{format_kata_ts(w_end)}")
-                            waktu_selesai_terakhir = w_end
+                    if w_start is None:
+                        if profile == "lrc_standar":
+                            potongan.append(k_teks)
+                            continue
+                        w_start = max(
+                            t_baris,
+                            (previous_word_time + 0.02) if previous_word_time is not None else t_baris,
+                        )
+                        w_end = w_start + 0.15
+                    w_start = max(w_start, t_baris)
+                    if profile == "karaoke_bersih" and previous_word_time is not None:
+                        w_start = max(w_start, previous_word_time + 0.02)
+                    if idx_k == len(daftar_kata) - 1 and w_end is not None:
+                        if profile == "karaoke_bersih":
+                            w_end = max(w_end, w_start + 0.02)
+                        if profile == "lrc_standar":
+                            potongan.append(k_teks)
+                        elif profile == "karaoke_bersih" and not include_closing_word_tag:
+                            potongan.append(f"{format_kata_ts(w_start)}{k_teks}")
                         else:
-                            if profile == "lrc_standar":
-                                potongan.append(k_teks)
-                            else:
-                                potongan.append(f"{format_kata_ts(w_start)}{k_teks}")
-                        previous_word_time = w_end
+                            potongan.append(f"{format_kata_ts(w_start)}{k_teks}{format_kata_ts(w_end)}")
+                        waktu_selesai_terakhir = w_end
                     else:
-                        potongan.append(k_teks)
+                        if profile == "lrc_standar":
+                            potongan.append(k_teks)
+                        else:
+                            potongan.append(f"{format_kata_ts(w_start)}{k_teks}")
+                    previous_word_time = w_end if w_end is not None else w_start
 
                 prev_line_ts = t_baris
-                baru.append(f"{ts_baris} {' '.join(potongan)}\n")
+                baru_isi.append(f"{ts_baris} {' '.join(potongan)}\n")
                 if enable_bilingual and terjemahan:
-                    translation_ts = ts_baris
-                    baru.append(
-                        f"{translation_ts} {format_baris_terjemahan(terjemahan, t_baris, profile)}\n"
+                    baru_isi.append(
+                        f"{ts_baris} {format_baris_terjemahan(terjemahan, t_baris, profile)}\n"
                     )
+
+            baru = [m + "\n" for m in meta_header]
+            if aligned_lines_count > 0 and aligned_lines_count >= fallback_lines_count:
+                baru.append(f"{TAG_MARKER_GPU}\n")
+            if fallback_lines_count > aligned_lines_count or aligned_lines_count == 0:
+                total_checked = aligned_lines_count + fallback_lines_count
+                self.last_align_used_fallback = True
+                self.last_align_fallback_reason = (
+                    f"Fallback {fallback_lines_count}/{total_checked} baris"
+                )
+            baru.extend(baru_isi)
 
             if (
                 profile != "lrc_standar"

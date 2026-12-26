@@ -210,7 +210,7 @@ class MultiProviderTranslator:
         self.bing_auth["exp"] = time.time() + 480
         return self.bing_auth
 
-    def _p_bing_batch(self, daftar_teks: List[str], sumber: str) -> List[str]:
+    def _p_bing_batch(self, daftar_teks: List[str], sumber: str, target_lang: Optional[str] = None) -> List[str]:
         cfg = self._get_bing_params()
         from_lang = "auto-detect" if sumber == "auto" else sumber
 
@@ -237,7 +237,7 @@ class MultiProviderTranslator:
                 data={
                     "fromLang": from_lang,
                     "text": "\n".join(tagged_lines),
-                    "to": self.target_lang,
+                    "to": target_lang or self.target_lang,
                     "token": cfg["token"],
                     "key": cfg["key"],
                 },
@@ -256,13 +256,13 @@ class MultiProviderTranslator:
                 time.sleep(random.uniform(0.7, 1.3))
         return hasil_total
 
-    def _p_bing(self, text: str, sumber: str) -> str:
-        return self._p_bing_batch([text], sumber)[0]
+    def _p_bing(self, text: str, sumber: str, target_lang: Optional[str] = None) -> str:
+        return self._p_bing_batch([text], sumber, target_lang=target_lang)[0]
 
-    def _p_google_chrome(self, text: str, sumber: str) -> str:
+    def _p_google_chrome(self, text: str, sumber: str, target_lang: Optional[str] = None) -> str:
         r = self.session.post(
             "https://clients5.google.com/translate_a/t",
-            params={"client": "dict-chrome-ex", "sl": sumber, "tl": self.target_lang},
+            params={"client": "dict-chrome-ex", "sl": sumber, "tl": target_lang or self.target_lang},
             data={"q": text},
             timeout=15,
         )
@@ -273,19 +273,19 @@ class MultiProviderTranslator:
             return str(pertama[0] if isinstance(pertama, list) else pertama).strip()
         raise ValueError("Respons clients5 tidak valid")
 
-    def _p_google_gtx(self, text: str, sumber: str) -> str:
+    def _p_google_gtx(self, text: str, sumber: str, target_lang: Optional[str] = None) -> str:
         r = self.session.post(
             "https://translate.googleapis.com/translate_a/single",
-            params={"client": "gtx", "sl": sumber, "tl": self.target_lang, "dt": "t"},
+            params={"client": "gtx", "sl": sumber, "tl": target_lang or self.target_lang, "dt": "t"},
             data={"q": text},
             timeout=15,
         )
         r.raise_for_status()
         return "".join(p[0] for p in r.json()[0] if p[0]).strip()
 
-    def _p_mymemory(self, text: str, sumber: str) -> str:
+    def _p_mymemory(self, text: str, sumber: str, target_lang: Optional[str] = None) -> str:
         src = "en" if sumber == "auto" else sumber
-        params = {"q": text, "langpair": f"{src}|{self.target_lang}"}
+        params = {"q": text, "langpair": f"{src}|{target_lang or self.target_lang}"}
         if self.email_mymemory:
             params["de"] = self.email_mymemory
         r = self.session.get(
@@ -326,7 +326,6 @@ class MultiProviderTranslator:
     def translate_one(self, teks: str, sumber: str = "auto", target_lang: Optional[str] = None) -> str:
         """Menerjemahkan satu baris teks dengan cache dan fallback berantai."""
         tgt = target_lang or self.target_lang
-        self.target_lang = tgt
         key = self._cache_key(teks, tgt)
         with _CACHE_LOCK:
             if key in self.cache:
@@ -345,13 +344,16 @@ class MultiProviderTranslator:
                 continue
             fn = provider_map[name]
             try:
-                hasil = self._call_with_retry(name, fn, teks, sumber, tries=2)
+                hasil = self._call_with_retry(
+                    name, lambda t, s, _fn=fn, _tgt=tgt: _fn(t, s, target_lang=_tgt), teks, sumber, tries=2
+                )
                 if hasil:
                     with _CACHE_LOCK:
                         self.cache[key] = hasil
                     time.sleep(random.uniform(0.25, 0.6))
                     return hasil
-            except Exception:
+            except Exception as exc:
+                self._log(f"    Provider {name} dilewati ({exc})")
                 continue
 
         raise RuntimeError("Semua provider terjemahan gagal atau sedang dalam masa cooldown.")
@@ -365,7 +367,6 @@ class MultiProviderTranslator:
     ) -> List[str]:
         """Menerjemahkan daftar baris secara efisien (batch terlebih dahulu lalu satuan)."""
         tgt = target_lang or self.target_lang
-        self.target_lang = tgt
 
         unik = list(dict.fromkeys(daftar))
         with _CACHE_LOCK:
@@ -377,7 +378,11 @@ class MultiProviderTranslator:
         ):
             try:
                 hasil_batch = self._call_with_retry(
-                    "bing_batch", self._p_bing_batch, belum, sumber, tries=2
+                    "bing_batch",
+                    lambda b, s, _tgt=tgt: self._p_bing_batch(b, s, target_lang=_tgt),
+                    belum,
+                    sumber,
+                    tries=2,
                 )
                 if len(hasil_batch) == len(belum):
                     for asli, terj in zip(belum, hasil_batch):

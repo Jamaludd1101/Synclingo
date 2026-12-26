@@ -5,6 +5,7 @@ Aplikasi desktop **PySide6** untuk sinkronisasi, transkripsi AI, terjemahan bili
 A lightweight **PySide6** desktop app for synchronizing, AI-transcribing, translating (bilingual or target-only), and repairing timestamps for **Song Lyrics (`.LRC`)** and **Movie/Anime Subtitles (`.SRT` / `.ASS`)**.
 
 ## Fitur Utama / Key Features
+<<<<<<< HEAD
 
 - **Live UI Switch (`ID | EN`)** — Bahasa antarmuka bisa diganti tanpa restart, terpisah dari bahasa target terjemahan.
 - **Profil Output Universal & Karaoke (`core/lrc_engine.py`, `core/srt_engine.py`)**:
@@ -20,9 +21,24 @@ A lightweight **PySide6** desktop app for synchronizing, AI-transcribing, transl
 - **UI Responsif & Seleksi Ala File Manager** — Toolbar 2 baris dengan popover `Opsi ▾`, pratinjau + diff sebelum/sesudah, orientasi `QSplitter` adaptif saat belah layar, dan seleksi `Ctrl+A` / `Shift+Klik` / `Ctrl+Klik`.
 
 ## Panduan Settingan Terbaik untuk Setiap Kondisi
+=======
+- **Live UI Switch (`ID | EN`)** — Bahasa antarmuka bisa diganti tanpa restart, terpisah dari bahasa target terjemahan.
+- **Backend Hybrid (`faster-whisper` `int8_float16` + `stable-ts`)** — Cepat dan hemat VRAM (aman di GPU 4 GB), tanpa membundel bobot model di installer.
+- **Deteksi Model Otomatis (`core/model_selector.py`)** — Menilai metadata MusicBrainz, genre, tempo, dan nama file.
+- **Mode `Bilingual` vs `Hapus Bahasa Asli (Target Saja)`** — Saling eksklusif; mendukung penghapusan baris sumber lokal tanpa panggilan API pada file yang sudah bilingual, proteksi tag `.ass`/`.srt`, lewati event `{\p1}`, serta penanganan baris karaoke `{\k...}`.
+- **Isolasi RAM Subprocess (`spawn`)** — Setiap grup model GPU berjalan di proses anak terpisah sehingga arena memori `ctranslate2`/`torch`/`numpy` langsung dikembalikan ke OS.
+- **Auto-Backup & Circuit Breaker API** — Backup atomik sebelum menimpa file, serta fallback otomatis multi-provider (`bing_batch` → `bing` → `google_chrome` → `google_gtx` → `mymemory`).
+- **UI Responsif & Seleksi Ala File Manager** — Toolbar 2 baris dengan popover `Opsi ▾`, orientasi `QSplitter` adaptif saat belah layar, sidebar collapsible, dan seleksi `Ctrl+A` / `Shift+Klik` / `Ctrl+Klik`.
 
-Gunakan tabel dan penjelasan di bawah ini agar file lama yang sudah bagus tidak tertimpa secara tidak sengaja dan hasil sinkronisasi tetap rapi di pemutar tujuan.
+## Prasyarat / Prerequisites
+- **Python 3.11+**
+- **FFmpeg & FFprobe** tersedia di `PATH`
+- *(Opsional)* **GPU NVIDIA CUDA** (`nvidia-cublas-cu12`, `nvidia-cudnn-cu12` untuk akselerasi `faster-whisper`)
+>>>>>>> 9ca98d4 (perbaikan bug 2.0.2)
 
+## Menjalankan dari Source / Running from Source
+
+<<<<<<< HEAD
 | Kondisi File / Tujuan | Preset & Model | Profil Output | Opsi Aktif (Centang) | Opsi Dimatikan & Tombol Aksi |
 | :--- | :--- | :--- | :--- | :--- |
 | **Lagu normal (diputar di banyak pemutar / HP)** | `Otomatis` / `Musik Normal` (`small`) | **LRC Kompatibel Universal** (`.xx`, per baris) | `Auto-Backup` (tambah `Terjemahan Bilingual` bila perlu) | Matikan `Paksa Generate Ulang`, `Force Re-align`, dan `Hapus Bahasa Asli`; klik **Mulai Proses Massal** |
@@ -53,17 +69,24 @@ Gunakan tabel dan penjelasan di bawah ini agar file lama yang sudah bagus tidak 
 
 ### Linux (CachyOS / Arch — Fish / Bash)
 
+=======
+### Linux (CachyOS / Arch — Fish / Bash)
+>>>>>>> 9ca98d4 (perbaikan bug 2.0.2)
 ```bash
 ~/02_kode/.venv/bin/python main.py
 ```
 
 ### Windows (PowerShell / CMD)
+<<<<<<< HEAD
 
+=======
+>>>>>>> 9ca98d4 (perbaikan bug 2.0.2)
 ```bat
 .venv\Scripts\python.exe main.py
 ```
 
 ## Menjalankan Pengujian / Running Tests
+<<<<<<< HEAD
 
 ```bash
 env PYTHONPATH=.. ~/02_kode/.venv/bin/python -m compileall -q main.py core workers ui
@@ -97,3 +120,29 @@ makepkg -fsi
 ```
 
 > **Catatan / Note:** Bobot model Whisper diunduh otomatis saat pertama kali dipakai ke direktori cache pengguna agar ukuran installer tetap kecil. Hanya folder cache model (`models\*`, `cache\*`, `huggingface\*`) yang dikecualikan di Inno Setup sehingga aset internal runtime seperti model VAD Silero (`.onnx`) tetap utuh.
+=======
+```bash
+~/02_kode/.venv/bin/python -m compileall -q main.py core workers ui
+~/02_kode/.venv/bin/python -m pytest -q
+```
+
+## Build Installer Lintas Platform / Packaging
+
+### Windows (`build_exe.bat` + `installer_script.iss`)
+1. Pastikan `pyinstaller` dan `ffmpeg` tersedia.
+2. Jalankan `build_exe.bat` untuk menghasilkan `dist\SyncLingo\`.
+3. Kompilasi `installer_script.iss` menggunakan **Inno Setup** (`iscc installer_script.iss`).
+
+### Linux / CachyOS (`build_linux.sh` & Arch `PKGBUILD`)
+```bash
+chmod +x build_linux.sh
+./build_linux.sh
+```
+Untuk paket native Arch / CachyOS:
+```bash
+cd packaging/arch
+makepkg -si
+```
+
+> **Catatan / Note:** Bobot model Whisper (`*.bin`, `*.pt`, `*.safetensors`) **tidak** dibundel ke dalam installer agar ukuran distribusi tetap kecil; model diunduh otomatis saat pertama kali dipakai.
+>>>>>>> 9ca98d4 (perbaikan bug 2.0.2)

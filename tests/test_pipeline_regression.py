@@ -444,3 +444,117 @@ def test_no_undefined_imports_in_batch_worker_and_widgets():
                     imported.add(alias.asname or alias.name)
         missing = required - imported
         assert not missing, f"{rel} missing imports: {sorted(missing)}"
+
+
+def test_align_lrc_mood_low_coverage_falls_back_and_omits_marker(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    import core.gpu_aligner as ga_mod
+    from core.backup_manager import BackupManager
+    from core.lrc_engine import TAG_MARKER_GPU
+
+    audio = tmp_path / "mood.flac"
+    audio.write_bytes(b"fake")
+    lrc = tmp_path / "mood.lrc"
+    lrc.write_text(
+        "[00:05.00] First line here\n"
+        "[00:10.00] Second missing line\n"
+        "[00:15.00] Third missing line\n"
+        "[00:20.00] Fourth missing line\n",
+        encoding="utf-8",
+    )
+
+    aligner = ga_mod.GPUForcedAligner(
+        translator=MagicMock(),
+        backup_manager=BackupManager(str(tmp_path / ".backup")),
+        log_callback=lambda _m: None,
+    )
+    aligner.ensure_model_loaded = MagicMock()
+    aligner.deteksi_bahasa_lirik = MagicMock(return_value="en")
+    aligner._backend = "stable_whisper"
+    aligner._loaded_device = "cpu"
+    aligner._model = MagicMock()
+
+    # Only the first line's words are returned; segment count != line count
+    fake_res = SimpleNamespace(
+        segments=[],
+        all_words=lambda: [
+            SimpleNamespace(word="First", start=5.0, end=5.4),
+            SimpleNamespace(word="line", start=5.4, end=5.8),
+            SimpleNamespace(word="here", start=5.8, end=6.2),
+        ],
+    )
+    aligner._model.align.return_value = fake_res
+
+    def fake_extract(_src, dst, *_args):
+        Path(dst).write_bytes(b"RIFFfakewav")
+        return True
+
+    monkeypatch.setattr(ga_mod, "cari_audio_pendamping", lambda _p: str(audio))
+    monkeypatch.setattr(aligner, "_extract_audio_chunk", fake_extract)
+
+    res = aligner.align_lrc_file(
+        lrc_path=str(lrc),
+        base_folder=str(tmp_path),
+        force=True,
+        enable_bilingual=False,
+        profile="karaoke_bersih",
+    )
+    assert res == "OK"
+    out = lrc.read_text(encoding="utf-8")
+    # Every lyric line must retain <mm:ss.xx> word timestamps (no naked words after line 1)
+    lyric_lines = [ln for ln in out.splitlines() if ln.startswith("[00:")]
+    assert len(lyric_lines) >= 4
+    for ln in lyric_lines[:4]:
+        assert "<" in ln, f"Line lost word timestamps: {ln}"
+    # Majority (3/4) fell back, so TAG_MARKER_GPU must NOT be written
+    assert TAG_MARKER_GPU not in out
+
+
+def test_translator_does_not_mutate_target_lang_and_logs_errors(monkeypatch):
+    from core.translator import MultiProviderTranslator
+
+    logs = []
+    tr = MultiProviderTranslator(target_lang="id", log_callback=logs.append)
+    monkeypatch.setattr(tr, "_p_bing_batch", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("bing down")))
+    monkeypatch.setattr(tr, "_p_google_chrome", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("chrome down")))
+    monkeypatch.setattr(tr, "_p_google_gtx", lambda text, _s, target_lang=None: f"{target_lang}:{text}")
+    monkeypatch.setattr(tr, "_p_mymemory", lambda text, _s, target_lang=None: f"{target_lang}:{text}")
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    out = tr.translate_one("Hello", sumber="en", target_lang="ja")
+    assert out == "ja:Hello"
+    assert tr.target_lang == "id", "translate_one must not mutate self.target_lang"
+    assert any("bing down" in m or "chrome down" in m for m in logs)
+
+
+def test_rapikan_bilingual_groups_2_and_3_digit_timestamps(tmp_path):
+    from unittest.mock import MagicMock
+    from core.backup_manager import BackupManager
+    from core.lrc_engine import LRCEngine
+
+    lrc = tmp_path / "ts_digits.lrc"
+    lrc.write_text(
+        "[00:13.230] Hello world\n"
+        "[00:13.23] (Halo dunia)\n"
+        "[00:16.00] Next line\n"
+        "[00:16.00] (Baris berikut)\n",
+        encoding="utf-8",
+    )
+    eng = LRCEngine(translator=MagicMock(), backup_manager=BackupManager(str(tmp_path / ".backup")))
+    lines = lrc.read_text(encoding="utf-8").splitlines(keepends=True)
+    changed = eng._rapikan_bilingual_eksisting(
+        lrc_path=str(lrc),
+        lines=lines,
+        enc="utf-8",
+        base_folder=str(tmp_path),
+        enable_word_sync=True,
+        create_backup=False,
+        profile="karaoke_bersih",
+    )
+    assert isinstance(changed, bool)
+    out = lrc.read_text(encoding="utf-8")
+    # Translation line must remain wrapped as (Halo dunia) and not get karaoke word tags
+    trans_lines = [ln for ln in out.splitlines() if "Halo dunia" in ln]
+    assert len(trans_lines) == 1
+    assert "<" not in trans_lines[0]

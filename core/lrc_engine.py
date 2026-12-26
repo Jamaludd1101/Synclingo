@@ -901,7 +901,7 @@ class LRCEngine:
             )
 
         baru: List[str] = []
-        kemunculan_ts: Dict[str, int] = {}
+        kemunculan_ts: Dict[object, int] = {}
         ada_perubahan = False
         ada_penutup_kosong = False
         t_akhir_terhitung: Optional[float] = None
@@ -909,8 +909,9 @@ class LRCEngine:
 
         for tipe, ts, t_start, teks, raw in parsed:
             if tipe == "lyric" and ts is not None:
-                urutan = kemunculan_ts.get(ts, 0)
-                kemunculan_ts[ts] = urutan + 1
+                ts_key = round(t_start, 3) if t_start is not None else ts
+                urutan = kemunculan_ts.get(ts_key, 0)
+                kemunculan_ts[ts_key] = urutan + 1
                 waktu_sebelum_baris = waktu_timestamp_sebelumnya
                 if t_start is not None:
                     waktu_timestamp_sebelumnya = t_start

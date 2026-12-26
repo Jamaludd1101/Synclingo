@@ -293,7 +293,7 @@ def classify_quality_bucket(item: Dict[str, str]) -> str:
     return "other"
 
 
-def enrich_item_metadata(item: Dict[str, str], mode: str = "lyrics") -> Dict[str, str]:
+def enrich_item_metadata(item: Dict[str, str], mode: str = "lyrics", overrides_path: Optional[str] = None) -> Dict[str, str]:
     """
     Melengkapi entri hasil pemindaian dengan:
     - status ringkas ('Siap Generate' / 'Perlu Cek' dll.)
@@ -332,7 +332,31 @@ def enrich_item_metadata(item: Dict[str, str], mode: str = "lyrics") -> Dict[str
             if enriched["status"] in ("Perlu Cek", "Needs Check", "Perlu Repair", "Needs Repair", "Belum Diproses"):
                 enriched["status"] = "GPU Aligned"
 
-    # Deteksi halusinasi pada file teks eksisting (kecuali sudah terkunci terverifikasi)
+    try:
+        dur_val = float(enriched.get("duration_sec", "0") or 0.0)
+    except ValueError:
+        dur_val = 0.0
+    ov_path = OVERRIDES_PATH if overrides_path is None else overrides_path
+    is_ignored_hal = (
+        enriched.get("ignore_hallucination") == "1"
+        or has_ignore_hallucination_override(file_path, dur_val, path=ov_path)
+    )
+    if is_ignored_hal and file_path and os.path.isfile(file_path) and has_valid_lrc_timestamps(file_path):
+        enriched["ignore_hallucination"] = "1"
+        enriched["hallucination"] = "0"
+        enriched["hallucination_reason"] = ""
+        existing_reason = enriched.get("repair_reason", "").strip()
+        if existing_reason.lower().startswith("halusinasi:"):
+            enriched["repair_reason"] = ""
+        if enriched["status"] in ("Perlu Cek", "Needs Check", "Perlu Repair", "Needs Repair", "Belum Diproses"):
+            enriched["status"] = "Optimal"
+        is_locked_verified = True
+    elif is_ignored_hal:
+        enriched["ignore_hallucination"] = "1"
+    else:
+        enriched.setdefault("ignore_hallucination", "0")
+
+    # Deteksi halusinasi pada file teks eksisting (kecuali sudah terkunci terverifikasi / ditandai OK)
     has_hallucination, hal_reason = (False, "") if is_locked_verified else detect_file_hallucination(file_path)
     if has_hallucination:
         enriched["hallucination"] = "1"
@@ -393,12 +417,41 @@ def load_file_overrides(path: str = OVERRIDES_PATH) -> Dict[str, Dict[str, str]]
     return {}
 
 
+def has_ignore_hallucination_override(
+    file_path: str,
+    duration_sec: float = 0.0,
+    path: str = OVERRIDES_PATH,
+) -> bool:
+    """Mengecek apakah file ditandai OK secara persisten (abaikan cek halusinasi)."""
+    if not file_path or not os.path.isfile(file_path):
+        return False
+    overrides = load_file_overrides(path)
+    if not overrides:
+        return False
+    key = build_media_cache_key(file_path, duration_sec)
+    if not key:
+        return False
+    if overrides.get(key, {}).get("ignore_hallucination") == "1":
+        return True
+    parts = key.split(":", 2)
+    if len(parts) == 3 and parts[2]:
+        size_part, _dur_part, phash_part = parts
+        for k, val in overrides.items():
+            if val.get("ignore_hallucination") != "1":
+                continue
+            k_parts = k.split(":", 2)
+            if len(k_parts) == 3 and k_parts[0] == size_part and k_parts[2] == phash_part:
+                return True
+    return False
+
+
 def save_file_override(
     identity_key: str,
     *,
     forced_language: Optional[str] = None,
     manual_lyric_candidate: Optional[str] = None,
     output_profile: Optional[str] = None,
+    ignore_hallucination: Optional[str] = None,
     path: str = OVERRIDES_PATH,
 ) -> Dict[str, str]:
     """Menyimpan override manual per file secara atomik berdasarkan kunci identitas file."""
@@ -412,7 +465,16 @@ def save_file_override(
         entry["manual_lyric_candidate"] = manual_lyric_candidate.strip()
     if output_profile is not None:
         entry["output_profile"] = output_profile.strip().lower()
-    data[identity_key] = entry
+    if ignore_hallucination is not None:
+        flag = str(ignore_hallucination).strip().lower()
+        if flag in ("1", "true", "yes"):
+            entry["ignore_hallucination"] = "1"
+        else:
+            entry.pop("ignore_hallucination", None)
+    if entry:
+        data[identity_key] = entry
+    else:
+        data.pop(identity_key, None)
     try:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         tmp = f"{path}.tmp"
@@ -427,6 +489,7 @@ def save_file_override(
 def validate_output_file_on_disk(
     file_path: str,
     media_duration_sec: float = 0.0,
+    overrides_path: Optional[str] = None,
 ) -> Dict[str, str]:
     """
     Validator tunggal yang dijalankan baik saat pemindaian awal maupun segera setelah
@@ -441,7 +504,9 @@ def validate_output_file_on_disk(
             "valid": "0",
         }
 
-    bad_hal, hal_reason = detect_file_hallucination(file_path)
+    ov_path = OVERRIDES_PATH if overrides_path is None else overrides_path
+    ignored_hal = has_ignore_hallucination_override(file_path, media_duration_sec, path=ov_path)
+    bad_hal, hal_reason = (False, "") if ignored_hal else detect_file_hallucination(file_path)
     if bad_hal:
         return {
             "status": "Perlu Cek",
@@ -586,6 +651,30 @@ class LibraryIndex:
                 if it.get("media_path"):
                     mapping[it["media_path"]] = ov
         return mapping
+
+    def set_ignore_hallucination(self, file_path: str, ignored: bool) -> None:
+        """Memperbarui status override Tandai OK pada in-memory index."""
+        key = os.path.abspath(file_path)
+        for it in self._items:
+            if os.path.abspath(it.get("path", "")) != key:
+                continue
+            if ignored:
+                it["ignore_hallucination"] = "1"
+                it["hallucination"] = "0"
+                it["hallucination_reason"] = ""
+                it["repair_reason"] = ""
+                if it.get("status") in ("Perlu Cek", "Needs Check", "Perlu Repair", "Needs Repair", "Belum Diproses"):
+                    it["status"] = "Optimal"
+            else:
+                it["ignore_hallucination"] = "0"
+                bad_hal, hal_reason = detect_file_hallucination(it.get("path", ""))
+                if bad_hal:
+                    it["hallucination"] = "1"
+                    it["hallucination_reason"] = hal_reason
+                    it["repair_reason"] = f"Halusinasi: {hal_reason}"
+                    it["status"] = "Perlu Cek"
+            it["quality_bucket"] = classify_quality_bucket(it)
+            break
 
     def update_item_status(
         self,

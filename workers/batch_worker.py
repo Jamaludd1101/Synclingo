@@ -370,6 +370,7 @@ class BatchProcessWorker(QThread):
         target_only = bool(self.config.get("target_only", False))
         use_gpu_word_sync = bool(self.config.get("use_gpu_word_sync", True))
         force_realign = bool(self.config.get("force_realign", False))
+        dry_run = bool(self.config.get("dry_run", False))
         enable_online_lyrics = bool(self.config.get("enable_online_lyrics", False))
         lrclib_client = (
             LRCLibClient(
@@ -416,6 +417,28 @@ class BatchProcessWorker(QThread):
         active_loaded_model = ""
         try:
             for idx, (item, assigned_model, strict_vad) in enumerate(execution_plan):
+                if dry_run:
+                    row_idx = int(item.get("row", idx))
+                    file_path = item.get("path", "")
+                    if mode == "movie" and softsub_only:
+                        plan_action = "Ekstrak Softsub"
+                    elif mode == "lyrics" and (use_gpu_word_sync or repair_only):
+                        plan_action = "LRCLIB -> Align GPU" if enable_online_lyrics else "Align per kata"
+                    elif mode == "lyrics":
+                        plan_action = "Terjemahkan / Rapikan LRC"
+                    else:
+                        plan_action = (
+                            "OpenSubtitles -> Rapikan SRT/ASS"
+                            if enable_online_subtitles
+                            else "Terjemahkan / Rapikan Subtitle"
+                        )
+                    self.log_emitted.emit(
+                        f"[DRY-RUN] {os.path.basename(file_path)} -> {plan_action}"
+                    )
+                    dilewati += 1
+                    self.file_finished.emit(row_idx, file_path, "Simulasi")
+                    continue
+
                 if self.is_stop_requested():
                     dilewati += max(0, total - idx)
                     self.log_emitted.emit("[HENTI AMAN] Antrean dihentikan dengan aman.")
@@ -805,6 +828,14 @@ class BatchProcessWorker(QThread):
                                     new_status = "Perlu Cek"
                                     self.log_emitted.emit(
                                         f"[VALIDASI DISK] {os.path.basename(result_path)} -> Perlu Cek ({disk_check.get('repair_reason', '')})"
+                                    )
+                                elif getattr(self.gpu_aligner, "last_align_used_fallback", False):
+                                    new_status = "Perlu Cek"
+                                    fb_reason = getattr(
+                                        self.gpu_aligner, "last_align_fallback_reason", "Fallback timestamp"
+                                    )
+                                    self.log_emitted.emit(
+                                        f"[FALLBACK] {os.path.basename(result_path)} -> Perlu Cek ({fb_reason})"
                                     )
                                 else:
                                     new_status = "GPU Aligned"

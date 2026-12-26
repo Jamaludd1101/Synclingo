@@ -15,7 +15,7 @@ import shutil
 import subprocess
 from typing import Dict, List, Optional, Set
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer
+from PySide6.QtCore import QItemSelectionModel, QEvent, QSize, Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -63,6 +63,7 @@ from .dialogs import (
     BatchSummaryDialog,
     CacheViewerDialog,
     ModeGuideDialog,
+    QuickDoctorDialog,
     SettingsDialog,
 )
 from .formatters import DiffDiskCache, format_duration_human, format_start_process_label
@@ -227,6 +228,12 @@ class SyncLingoMainWindow(QMainWindow):
         self.btn_menu_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         layout.addWidget(self.btn_menu_settings)
 
+        self.btn_doctor = QPushButton()
+        self.btn_doctor.setIcon(get_ui_icon("repair_drift", "#1ABC9C", 18))
+        self.btn_doctor.setObjectName("UtilityButton")
+        self.btn_doctor.setCursor(Qt.CursorShape.PointingHandCursor)
+        layout.addWidget(self.btn_doctor)
+
         layout.addStretch()
 
         gpu_card = QFrame()
@@ -387,7 +394,10 @@ class SyncLingoMainWindow(QMainWindow):
         config_bar.setObjectName("CardFrame")
         config_outer = QVBoxLayout(config_bar)
         config_outer.setContentsMargins(10, 7, 10, 6)
-        config_outer.setSpacing(8)
+        config_outer.setSpacing(6)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(10)
 
         config_layout = QHBoxLayout()
         config_layout.setSpacing(10)
@@ -412,21 +422,22 @@ class SyncLingoMainWindow(QMainWindow):
         self.toggle_bilingual.installEventFilter(self)
         self.lbl_preset = QLabel()
         self.lbl_preset.setStyleSheet("color: #8C9BA5; font-size: 11px;")
-        config_layout.addWidget(self.lbl_preset)
+        preset_row.addWidget(self.lbl_preset)
 
         self.combo_preset = QComboBox()
         for pk in ("auto", "music_normal", "phonk_slowed", "movie_en", "anime_jp", "movie_auto", "custom"):
             self.combo_preset.addItem("", pk)
-        self.combo_preset.setMinimumWidth(210)
-        self.combo_preset.setMaximumWidth(260)
-        config_layout.addWidget(self.combo_preset)
+        self.combo_preset.setMinimumWidth(220)
+        self.combo_preset.setMaximumWidth(280)
+        preset_row.addWidget(self.combo_preset)
         self.lbl_preset.setVisible(True)
         self.combo_preset.setVisible(True)
         self.lbl_preset_hint = QLabel()
         self.lbl_preset_hint.setObjectName("PresetHintLabel")
         self.lbl_preset_hint.setStyleSheet("color: #F6B93B; font-size: 10px;")
         self.lbl_preset_hint.setWordWrap(False)
-        config_layout.addWidget(self.lbl_preset_hint)
+        self.lbl_preset_hint.setMinimumWidth(0)
+        preset_row.addWidget(self.lbl_preset_hint, 1)
 
         mode_segment_layout.addWidget(self.toggle_bilingual)
         self.toggle_target_only = ToggleSwitch("")
@@ -569,7 +580,7 @@ class SyncLingoMainWindow(QMainWindow):
             }
             """
         )
-        config_layout.addWidget(self.btn_options)
+        preset_row.addWidget(self.btn_options)
         self.options_menu = QMenu(self)
         self.options_menu.setMinimumWidth(280)
         self.options_menu.setStyleSheet(
@@ -613,6 +624,7 @@ class SyncLingoMainWindow(QMainWindow):
         )
         config_layout.addStretch()
 
+        config_outer.addLayout(preset_row)
         config_outer.addLayout(config_layout)
 
         self.lbl_context_hint = QLabel()
@@ -648,7 +660,12 @@ class SyncLingoMainWindow(QMainWindow):
         left_layout.setContentsMargins(10, 12, 10, 8)
         left_layout.setSpacing(8)
 
+        self._dry_run_mode = False
         self.chip_bar = FilterChipBar()
+        self.btn_select_ready = QPushButton()
+        self.btn_select_ready.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_select_needs_check = QPushButton()
+        self.btn_select_needs_check.setCursor(Qt.CursorShape.PointingHandCursor)
         left_layout.addWidget(self.chip_bar)
 
         tbl_header = QHBoxLayout()
@@ -789,6 +806,9 @@ class SyncLingoMainWindow(QMainWindow):
         self.btn_menu_backup.clicked.connect(self.open_backup_manager)
         self.btn_menu_cache.clicked.connect(self.open_cache_viewer)
         self.btn_menu_settings.clicked.connect(self.open_settings_dialog)
+        self.btn_doctor.clicked.connect(self.open_quick_doctor)
+        self.btn_select_ready.clicked.connect(self._select_ready_rows)
+        self.btn_select_needs_check.clicked.connect(self._select_needs_check_rows)
 
         self.btn_browse.clicked.connect(self.choose_folder)
         self.btn_subtitle_folder.clicked.connect(self.choose_subtitle_folder)
@@ -860,6 +880,12 @@ class SyncLingoMainWindow(QMainWindow):
         self.btn_menu_cache.setToolTip(tr("btn_cache_mgr_tip"))
         self.btn_menu_settings.setText(tr("btn_settings"))
         self.btn_menu_settings.setToolTip(tr("btn_settings_tip"))
+        self.btn_doctor.setText(tr("btn_doctor"))
+        self.btn_doctor.setToolTip(tr("btn_doctor_tip"))
+        self.btn_select_ready.setText(tr("btn_select_ready"))
+        self.btn_select_ready.setToolTip(tr("btn_select_ready_tip"))
+        self.btn_select_needs_check.setText(tr("btn_select_needs_check"))
+        self.btn_select_needs_check.setToolTip(tr("btn_select_needs_check_tip"))
 
         self.lbl_cuda.setText(tr("gpu_ready") if self._cuda_ok else tr("gpu_cpu"))
         self.lbl_gpu_name.setToolTip(tr("gpu_tip"))
@@ -1364,11 +1390,9 @@ class SyncLingoMainWindow(QMainWindow):
             self.queue_table.setItem(row, 3, QTableWidgetItem(item.get("lang_tempo", "")))
 
             badge = StatusBadge(item.get("status", "Belum Diproses"))
-            reason = item.get("repair_reason", "")
-            if item.get("status") in ("Siap Generate", "Ready to Generate", "Belum Ada Teks (Siap Generate)"):
-                badge.setToolTip(tr("status_ready_generate_tip"))
-            elif reason:
-                badge.setToolTip(reason)
+            tip_text = self._status_tooltip_for_item(item)
+            if tip_text:
+                badge.setToolTip(tip_text)
             self.queue_table.setCellWidget(row, 4, badge)
 
             act_widget = QWidget()
@@ -1409,6 +1433,24 @@ class SyncLingoMainWindow(QMainWindow):
             self._preview_row(0)
         self.queue_table.setUpdatesEnabled(True)
 
+    def _status_tooltip_for_item(self, item: Dict[str, str]) -> str:
+        status = item.get("status", "")
+        if status in ("Siap Generate", "Ready to Generate", "Belum Ada Teks (Siap Generate)"):
+            return tr("status_ready_generate_tip")
+        if item.get("ignore_hallucination") == "1":
+            return tr("status_ignored_tip")
+        rep = item.get("repair_reason", "").strip()
+        hal = item.get("hallucination_reason", "").strip()
+        if rep and hal and hal not in rep:
+            detail = f"{rep} | {hal}"
+        else:
+            detail = rep or hal
+        if not detail:
+            return ""
+        if status in ("Perlu Cek", "Needs Check", "Perlu Repair", "Needs Repair"):
+            return f"{tr('reason_needs_check')}: {detail}"
+        return detail
+
     def _show_row_context_menu(self, pos) -> None:
         index = self.queue_table.indexAt(pos)
         if not index.isValid():
@@ -1438,6 +1480,16 @@ class SyncLingoMainWindow(QMainWindow):
         act_manual_lyrics = menu.addAction(
             get_ui_icon("lyrics_mode", "#F6B93B", 16), tr("ctx_manual_lyrics")
         )
+        is_ignored = item.get("ignore_hallucination") == "1"
+        is_flagged = (
+            item.get("status") in ("Perlu Cek", "Needs Check", "Perlu Repair", "Needs Repair")
+            or item.get("hallucination") == "1"
+        )
+        act_mark_ok = None
+        if is_ignored:
+            act_mark_ok = menu.addAction(get_ui_icon("backup_shield", "#F6B93B", 16), tr("ctx_unmark_ok"))
+        elif is_flagged:
+            act_mark_ok = menu.addAction(get_ui_icon("backup_shield", "#1ABC9C", 16), tr("ctx_mark_ok"))
         menu.addSeparator()
         act_open_dir = menu.addAction(get_ui_icon("folder_scan", "#BDC3C7", 16), tr("ctx_open_dir"))
 
@@ -1486,6 +1538,15 @@ class SyncLingoMainWindow(QMainWindow):
                         detail=f"manual={text_val.strip()}",
                     )
                 )
+        elif act_mark_ok is not None and chosen == act_mark_ok:
+            new_ignored = not is_ignored
+            dur_val = float(item.get("duration_sec") or 0.0)
+            id_key = build_media_cache_key(item.get("path", ""), dur_val)
+            save_file_override(id_key, ignore_hallucination="1" if new_ignored else "0")
+            self.library_index.set_ignore_hallucination(item.get("path", ""), new_ignored)
+            log_key = "mark_ok_saved_log" if new_ignored else "unmark_ok_saved_log"
+            self.log_console.append_log(tr(log_key, name=os.path.basename(item.get("path", ""))))
+            self._render_filtered_table()
         elif chosen == act_open_dir:
             folder = os.path.dirname(item["path"])
             if os.path.isdir(folder):
@@ -1631,6 +1692,12 @@ class SyncLingoMainWindow(QMainWindow):
         act.setCheckable(True)
         act.setChecked(self.toggle_auto_generate.isChecked())
         act.toggled.connect(self.toggle_auto_generate.setChecked)
+
+        act_dry = self.options_menu.addAction(tr("tgl_dry_run"))
+        act_dry.setToolTip(tr("tgl_dry_run_tip"))
+        act_dry.setCheckable(True)
+        act_dry.setChecked(self._dry_run_mode)
+        act_dry.toggled.connect(lambda checked: setattr(self, "_dry_run_mode", bool(checked)))
 
         self.options_menu.addSeparator()
         act = self.options_menu.addAction(tr("btn_repair_drift") if self._current_mode == "lyrics" else tr("btn_extract_softsub"))
@@ -1820,6 +1887,7 @@ class SyncLingoMainWindow(QMainWindow):
             "mode": self._current_mode,
             "base_folder": self.input_folder.text().strip(),
             "repair_only": repair_only,
+            "dry_run": bool(getattr(self, "_dry_run_mode", False)),
             "generate_only": generate_only,
             "extract_softsub_only": softsub_only,
             "whisper_model": self.combo_whisper_model.currentData() or "small",
@@ -1900,6 +1968,9 @@ class SyncLingoMainWindow(QMainWindow):
         badge = self.queue_table.cellWidget(row, 4)
         if isinstance(badge, StatusBadge):
             badge.set_status(new_status)
+            if 0 <= row < len(self._visible_items):
+                tip_text = self._status_tooltip_for_item(self._visible_items[row])
+                badge.setToolTip(tip_text)
         if 0 <= row < len(self._visible_items):
             old_path = self._visible_items[row]["path"]
             self._visible_items[row]["status"] = new_status
@@ -2028,6 +2099,54 @@ class SyncLingoMainWindow(QMainWindow):
             msg.exec()
             if msg.clickedButton() is btn_open:
                 self.open_settings_dialog(focus_opensubtitles_key=True)
+
+    def open_quick_doctor(self) -> None:
+        dlg = QuickDoctorDialog(
+            opensubtitles_enabled=self.toggle_online_subtitles.isChecked(),
+            opensubtitles_api_key=self._opensubtitles_api_key,
+            online_lyrics_enabled=self.toggle_online_lyrics.isChecked(),
+            parent=self,
+        )
+        dlg.exec()
+
+    def _select_rows_matching(self, statuses: Set[str]) -> None:
+        sel_model = self.queue_table.selectionModel()
+        if sel_model is None:
+            return
+        self.queue_table.clearSelection()
+        first_row = None
+        for row, item in enumerate(self._visible_items):
+            if item.get("status", "") in statuses:
+                idx = self.queue_table.model().index(row, 0)
+                sel_model.select(
+                    idx,
+                    QItemSelectionModel.SelectionFlag.Select
+                    | QItemSelectionModel.SelectionFlag.Rows,
+                )
+                if first_row is None:
+                    first_row = row
+        self._update_start_button_label()
+        if first_row is not None:
+            self.queue_table.scrollTo(self.queue_table.model().index(first_row, 0))
+
+    def _select_ready_rows(self) -> None:
+        self._select_rows_matching({
+            "Belum Ada Teks (Siap Generate)",
+            "Siap Generate",
+            "Ready to Generate",
+            "Belum Diproses",
+            "Unprocessed",
+            "Siap Ekstrak",
+            "Ready to Extract",
+        })
+
+    def _select_needs_check_rows(self) -> None:
+        self._select_rows_matching({
+            "Perlu Cek",
+            "Needs Check",
+            "Perlu Repair",
+            "Needs Repair",
+        })
 
     def open_settings_dialog(self, focus_opensubtitles_key: bool = False) -> None:
         dlg = SettingsDialog(

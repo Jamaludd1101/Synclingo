@@ -11,6 +11,7 @@ Dialog utilitas antarmuka SyncLingo:
 from typing import List, Optional
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -593,3 +594,67 @@ class BatchSummaryDialog(QDialog):
             )
         except OSError as exc:
             QMessageBox.warning(self, "Error", str(exc))
+
+
+
+class QuickDoctorDialog(QDialog):
+    """Dialog diagnostik cepat untuk memeriksa kesiapan runtime SyncLingo."""
+
+    def __init__(
+        self,
+        *,
+        opensubtitles_enabled: bool = False,
+        opensubtitles_api_key: str = "",
+        online_lyrics_enabled: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        from ..core.diagnostics import run_quick_doctor
+
+        self._run_checks = lambda: run_quick_doctor(
+            opensubtitles_enabled=opensubtitles_enabled,
+            opensubtitles_api_key=opensubtitles_api_key,
+            online_lyrics_enabled=online_lyrics_enabled,
+        )
+        self.setWindowTitle(tr("dlg_doctor_title"))
+        self.resize(580, 360)
+
+        layout = QVBoxLayout(self)
+        self._table = QTableWidget(0, 3)
+        self._table.setHorizontalHeaderLabels(["Komponen", "Status", "Detail"])
+        self._table.horizontalHeader().setStretchLastSection(True)
+        self._table.verticalHeader().setVisible(False)
+        self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        layout.addWidget(self._table)
+
+        btn_row = QHBoxLayout()
+        btn_refresh = QPushButton(tr("dlg_doctor_refresh"))
+        btn_refresh.clicked.connect(self._populate)
+        btn_close = QPushButton(tr("btn_close"))
+        btn_close.clicked.connect(self.accept)
+        btn_row.addWidget(btn_refresh)
+        btn_row.addStretch()
+        btn_row.addWidget(btn_close)
+        layout.addLayout(btn_row)
+
+        self._populate()
+
+    def _populate(self) -> None:
+        checks = self._run_checks()
+        self._table.setRowCount(len(checks))
+        status_labels = {
+            "ok": ("OK", "#2ECC71"),
+            "warn": ("WARN", "#F6B93B"),
+            "error": ("ERROR", "#E74C3C"),
+        }
+        for row, chk in enumerate(checks):
+            label_item = QTableWidgetItem(tr(chk.label_key))
+            st_text, st_color = status_labels.get(chk.status, ("?", "#9AA5B1"))
+            st_item = QTableWidgetItem(st_text)
+            st_item.setForeground(QColor(st_color))
+            detail_item = QTableWidgetItem(chk.detail)
+            self._table.setItem(row, 0, label_item)
+            self._table.setItem(row, 1, st_item)
+            self._table.setItem(row, 2, detail_item)
+        self._table.resizeColumnsToContents()
+        self._table.horizontalHeader().setStretchLastSection(True)
