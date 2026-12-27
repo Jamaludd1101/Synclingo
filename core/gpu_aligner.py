@@ -927,6 +927,10 @@ class GPUForcedAligner:
             if words:
                 parts: List[str] = []
                 previous_word_start = None
+                last_valid_w_idx = max(
+                    (i_w for i_w, w_item in enumerate(words) if str(w_item.get("word", "")).strip()),
+                    default=-1,
+                )
                 for idx_w, w in enumerate(words):
                     w_text = str(w.get("word", "")).strip()
                     w_start = float(w.get("start", start))
@@ -937,7 +941,7 @@ class GPUForcedAligner:
                             if previous_word_start is not None:
                                 w_start = max(w_start, previous_word_start + MIN_WORD_GAP_SEC)
                             w_end = max(w_end, w_start + MIN_WORD_GAP_SEC)
-                        if idx_w == len(words) - 1:
+                        if idx_w == last_valid_w_idx:
                             if profile == "lrc_standar":
                                 parts.append(w_text)
                             elif profile == "karaoke_bersih" and not include_closing_word_tag:
@@ -1317,6 +1321,8 @@ class GPUForcedAligner:
         )
 
         all_segments: List[Dict] = []
+        dropped = 0
+        did_relaxed_retry = False
         try:
             if stop_check is not None and stop_check():
                 return None
@@ -1413,7 +1419,15 @@ class GPUForcedAligner:
                             self._log(
                                 f"[VAD RETRY] Chunk {c_idx + 1} kosong dengan VAD ketat. Mengulang 1x dengan VAD lebih longgar..."
                             )
-                            retry_segs = self._run_transcribe_once(chunk_wav, language, False, offset_sec=offset)
+                            retry_segs = self._run_transcribe_once(
+                                chunk_wav,
+                                language,
+                                False,
+                                offset_sec=offset,
+                                vad_enabled=vad_enabled,
+                                stop_check=stop_check,
+                                sensitive_movie_vad=(fmt in ("srt", "ass")),
+                            )
                             clean_chunk, dropped_r = filter_hallucinated_segments(retry_segs)
                             dropped_c += dropped_r
                             del retry_segs
@@ -1471,6 +1485,7 @@ class GPUForcedAligner:
                             strict_vad,
                             vad_enabled=vad_enabled,
                             stop_check=stop_check,
+                            sensitive_movie_vad=(fmt in ("srt", "ass")),
                         )
                     except Exception as exc:
                         if self._backend == "faster_whisper" and _is_missing_cuda_lib_error(exc):
@@ -1490,6 +1505,7 @@ class GPUForcedAligner:
                                 strict_vad,
                                 vad_enabled=vad_enabled,
                                 stop_check=stop_check,
+                                sensitive_movie_vad=(fmt in ("srt", "ass")),
                             )
                         elif self._loaded_device == "cuda" and _is_cuda_oom(exc):
                             self._log(f"[VRAM] CUDA OOM saat transkripsi ({exc}). Mengulang di CPU...")
@@ -1498,7 +1514,12 @@ class GPUForcedAligner:
                             if stop_check is not None and stop_check():
                                 return None
                             raw_segs = self._run_transcribe_once(
-                                src_input, language, strict_vad, vad_enabled=vad_enabled, stop_check=stop_check
+                                src_input,
+                                language,
+                                strict_vad,
+                                vad_enabled=vad_enabled,
+                                stop_check=stop_check,
+                                sensitive_movie_vad=(fmt in ("srt", "ass")),
                             )
                         else:
                             raise
@@ -1523,7 +1544,14 @@ class GPUForcedAligner:
                                 retry_input = r_wav
                         if stop_check is not None and stop_check():
                             return None
-                        retry_segs = self._run_transcribe_once(retry_input, language, False, stop_check=stop_check)
+                        retry_segs = self._run_transcribe_once(
+                            retry_input,
+                            language,
+                            False,
+                            vad_enabled=vad_enabled,
+                            stop_check=stop_check,
+                            sensitive_movie_vad=(fmt in ("srt", "ass")),
+                        )
                     finally:
                         if retry_tmp is not None:
                             retry_tmp.cleanup()
@@ -1537,8 +1565,8 @@ class GPUForcedAligner:
             if not all_segments:
                 if stop_check is not None and stop_check():
                     return None
-                dropped_any = locals().get("dropped", 0)
-                did_retry = locals().get("did_relaxed_retry", False)
+                dropped_any = dropped
+                did_retry = did_relaxed_retry
                 has_valid_duration = duration_sec > 0.0
                 if dropped_any == 0 and has_valid_duration and ((vad_enabled and did_retry) or (not vad_enabled)):
                     self.last_status = "Instrumental"
@@ -1835,6 +1863,7 @@ class GPUForcedAligner:
         source_lang: str = "auto",
         target_lang: str = "id",
         enable_bilingual: bool = True,
+        target_only: bool = False,
         force: bool = False,
         repair_only: bool = False,
         create_backup: bool = True,
@@ -2212,11 +2241,14 @@ class GPUForcedAligner:
                     previous_word_start = w_start
 
                 prev_line_ts = t_baris
-                baru_isi.append(f"{ts_baris} {' '.join(potongan)}\n")
-                if enable_bilingual and terjemahan:
-                    baru_isi.append(
-                        f"{ts_baris} {format_baris_terjemahan(terjemahan, t_baris, profile)}\n"
-                    )
+                if target_only and terjemahan:
+                    baru_isi.append(f"{ts_baris} {terjemahan}\n")
+                else:
+                    baru_isi.append(f"{ts_baris} {' '.join(potongan)}\n")
+                    if enable_bilingual and terjemahan:
+                        baru_isi.append(
+                            f"{ts_baris} {format_baris_terjemahan(terjemahan, t_baris, profile)}\n"
+                        )
 
             baru = [m + "\n" for m in meta_header]
             if aligned_lines_count > 0 and aligned_lines_count >= fallback_lines_count:

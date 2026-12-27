@@ -287,6 +287,7 @@ def _sanitize_word_tagged_body(
     raw_matches = list(_WORD_TOKEN_RE.finditer(body))
     if not raw_matches:
         return " ".join(body.split())
+    leading_prefix = body[:raw_matches[0].start()].strip()
 
     words: List[Tuple[float, str]] = []
     closing_ts: Optional[float] = None
@@ -381,13 +382,16 @@ def _sanitize_word_tagged_body(
         target_end = max(closing_ts if closing_ts is not None else 0.0, last_w_ts + min_last_word_dur)
         if next_line_ts is not None:
             cap = next_line_ts - 0.03
-            if cap > last_w_ts + 0.01:
+            if cap > last_w_ts:
                 target_end = min(target_end, cap)
-            else:
-                target_end = max(last_w_ts + 0.01, cap)
-        parts[-1] = f"{parts[-1]}{format_kata_ts(target_end)}"
+                parts[-1] = f"{parts[-1]}{format_kata_ts(target_end)}"
+        else:
+            parts[-1] = f"{parts[-1]}{format_kata_ts(target_end)}"
 
-    return " ".join(parts)
+    result_body = " ".join(parts)
+    if leading_prefix:
+        return f"{leading_prefix} {result_body}"
+    return result_body
 
 
 def sanitize_lrc_lines(

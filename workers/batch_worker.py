@@ -370,6 +370,14 @@ class BatchProcessWorker(QThread):
         target_only = bool(self.config.get("target_only", False))
         use_gpu_word_sync = bool(self.config.get("use_gpu_word_sync", True))
         force_realign = bool(self.config.get("force_realign", False))
+        cfg_profile = str(self.config.get("lrc_profile", "") or "").strip()
+        effective_profile = (
+            cfg_profile
+            if cfg_profile in ("bilingual_lengkap", "lrc_standar", "karaoke_bersih")
+            else ("bilingual_lengkap" if use_gpu_word_sync else "lrc_standar")
+        )
+        if not use_gpu_word_sync:
+            effective_profile = "lrc_standar"
         dry_run = bool(self.config.get("dry_run", False))
         enable_online_lyrics = bool(self.config.get("enable_online_lyrics", False))
         lrclib_client = (
@@ -542,6 +550,7 @@ class BatchProcessWorker(QThread):
                             )
                         else:
                             generated = None
+                            did_transcribe_media = False
                             # Prioritaskan lirik tertanam hanya bila benar-benar ada teksnya
                             if (
                                 mode == "lyrics"
@@ -564,6 +573,7 @@ class BatchProcessWorker(QThread):
                                         enable_bilingual=enable_bilingual,
                                         create_backup=auto_backup,
                                         stop_check=self.is_stop_requested,
+                                        profile=effective_profile,
                                     )
 
                             # Prioritas online (LRCLIB) bila diaktifkan & belum ada lirik tertanam
@@ -613,9 +623,11 @@ class BatchProcessWorker(QThread):
                                                     source_lang=source_lang,
                                                     target_lang=target_lang,
                                                     enable_bilingual=enable_bilingual,
+                                                    target_only=target_only,
                                                     force=True,
                                                     create_backup=False,
                                                     stop_check=self.is_stop_requested,
+                                                    profile=effective_profile,
                                                 )
                                             elif enable_bilingual or target_only:
                                                 self.log_emitted.emit(
@@ -631,6 +643,7 @@ class BatchProcessWorker(QThread):
                                                     target_lang=target_lang,
                                                     create_backup=False,
                                                     stop_check=self.is_stop_requested,
+                                                    profile="lrc_standar",
                                                 )
                                             generated = saved_lrc
                                     elif lrclib_match.kind == "plain" and lrclib_match.plain_lyrics.strip():
@@ -648,6 +661,7 @@ class BatchProcessWorker(QThread):
                                             enable_bilingual=enable_bilingual,
                                             create_backup=auto_backup,
                                             stop_check=self.is_stop_requested,
+                                            profile=effective_profile,
                                         )
 
                             # Prioritas online (OpenSubtitles) untuk video bila diaktifkan & belum ada subtitle
@@ -725,8 +739,47 @@ class BatchProcessWorker(QThread):
                                     resume_partial=not generate_only,
                                     chunk_progress_callback=self.chunk_progress.emit,
                                     vad_enabled=not is_manual_instr_retry,
+                                    profile=effective_profile,
                                 )
+                                did_transcribe_media = bool(generated)
                             if generated:
+                                if (
+                                    did_transcribe_media
+                                    and (enable_bilingual or target_only)
+                                    and not self.is_stop_requested()
+                                ):
+                                    if mode == "lyrics" and out_fmt == "lrc":
+                                        self.log_emitted.emit(
+                                            f"[GENERATE -> TERJEMAH] Memproses terjemahan: {os.path.basename(generated)}..."
+                                        )
+                                        self.lrc_engine.process_file(
+                                            lrc_path=generated,
+                                            base_folder=base_folder,
+                                            enable_bilingual=enable_bilingual,
+                                            target_only=target_only,
+                                            enable_word_sync=use_gpu_word_sync,
+                                            source_lang=source_lang,
+                                            target_lang=target_lang,
+                                            create_backup=False,
+                                            stop_check=self.is_stop_requested,
+                                            profile=effective_profile,
+                                        )
+                                    elif mode == "movie" and out_fmt in ("srt", "ass"):
+                                        self.log_emitted.emit(
+                                            f"[GENERATE -> TERJEMAH] Memproses terjemahan subtitle: {os.path.basename(generated)}..."
+                                        )
+                                        self.srt_engine.process_item(
+                                            item_path=generated,
+                                            base_folder=base_folder,
+                                            enable_bilingual=enable_bilingual,
+                                            target_only=target_only,
+                                            extract_embedded=False,
+                                            max_chars_per_line=max_chars_per_line,
+                                            source_lang=source_lang,
+                                            target_lang=target_lang,
+                                            create_backup=False,
+                                            stop_check=self.is_stop_requested,
+                                        )
                                 result_path = generated
                                 digenerate += 1
                                 # Validasi ulang dari disk memakai validator tunggal yang sama dengan scan awal
@@ -810,10 +863,12 @@ class BatchProcessWorker(QThread):
                                 source_lang=source_lang,
                                 target_lang=target_lang,
                                 enable_bilingual=enable_bilingual,
+                                target_only=target_only,
                                 force=force_realign,
                                 repair_only=repair_only,
                                 create_backup=auto_backup,
                                 stop_check=self.is_stop_requested,
+                                profile=effective_profile,
                             )
                             if res == "OK":
                                 sukses += 1
@@ -878,6 +933,7 @@ class BatchProcessWorker(QThread):
                                 target_lang=target_lang,
                                 create_backup=auto_backup,
                                 stop_check=self.is_stop_requested,
+                                profile="lrc_standar",
                             )
                             if changed:
                                 sukses += 1

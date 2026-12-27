@@ -675,14 +675,13 @@ class SyncLingoMainWindow(QMainWindow):
         tbl_header.addWidget(self.lbl_queue_summary)
         left_layout.addLayout(tbl_header)
 
-        self.queue_table = QTableWidget(0, 6)
+        self.queue_table = QTableWidget(0, 5)
         hdr = self.queue_table.horizontalHeader()
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         self.queue_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.queue_table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
         self.queue_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -976,7 +975,6 @@ class SyncLingoMainWindow(QMainWindow):
                 tr("col_model"),
                 tr("col_lang_tempo"),
                 tr("col_status"),
-                tr("col_actions"),
             ]
         )
         col_tips = [
@@ -985,7 +983,6 @@ class SyncLingoMainWindow(QMainWindow):
             "col_model_tip",
             "col_lang_tempo_tip",
             "col_status_tip",
-            "col_actions_tip",
         ]
         for col, key in enumerate(col_tips):
             it = self.queue_table.horizontalHeaderItem(col)
@@ -1395,38 +1392,6 @@ class SyncLingoMainWindow(QMainWindow):
                 badge.setToolTip(tip_text)
             self.queue_table.setCellWidget(row, 4, badge)
 
-            act_widget = QWidget()
-            act_ly = QHBoxLayout(act_widget)
-            act_ly.setContentsMargins(3, 2, 3, 2)
-            act_ly.setSpacing(3)
-
-            btn_prev = QPushButton()
-            btn_prev.setIcon(get_ui_icon("live_preview", "#3DAEE9", 14))
-            btn_prev.setToolTip(tr("act_prev_tip"))
-            btn_prev.setFixedSize(24, 22)
-            btn_prev.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_prev.clicked.connect(lambda _c, r=row: self._preview_row(r))
-            act_ly.addWidget(btn_prev)
-
-            btn_rest = QPushButton()
-            btn_rest.setIcon(get_ui_icon("backup_shield", "#F6B93B", 14))
-            btn_rest.setToolTip(tr("act_restore_tip"))
-            btn_rest.setFixedSize(24, 22)
-            btn_rest.setEnabled(item.get("has_backup") == "1")
-            btn_rest.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_rest.clicked.connect(lambda _c, r=row: self._restore_single_row(r))
-            act_ly.addWidget(btn_rest)
-
-            btn_generate = QPushButton()
-            btn_generate.setIcon(get_ui_icon("gpu_cuda", "#F6B93B", 14))
-            btn_generate.setToolTip(tr("act_regen_tip"))
-            btn_generate.setFixedSize(24, 22)
-            btn_generate.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn_generate.clicked.connect(lambda _c, r=row: self._generate_row(r))
-            act_ly.addWidget(btn_generate)
-
-            self.queue_table.setCellWidget(row, 5, act_widget)
-
         self._checked_paths_override = None
         if filtered:
             self.queue_table.selectRow(0)
@@ -1455,70 +1420,132 @@ class SyncLingoMainWindow(QMainWindow):
         index = self.queue_table.indexAt(pos)
         if not index.isValid():
             return
-        row = index.row()
-        if not (0 <= row < len(self._visible_items)):
+        clicked_row = index.row()
+        if not (0 <= clicked_row < len(self._visible_items)):
             return
-        item = self._visible_items[row]
+
+        sel_model = self.queue_table.selectionModel()
+        selected_rows = (
+            sorted({idx.row() for idx in sel_model.selectedRows() if 0 <= idx.row() < len(self._visible_items)})
+            if sel_model is not None
+            else []
+        )
+        if clicked_row not in selected_rows:
+            self.queue_table.selectRow(clicked_row)
+            selected_rows = [clicked_row]
+
+        selected_items = [self._visible_items[r] for r in selected_rows]
+        multi = len(selected_rows) > 1
+        suffix = f" ({len(selected_rows)})" if multi else ""
+        item = self._visible_items[clicked_row]
 
         menu = QMenu(self)
         act_preview = menu.addAction(get_ui_icon("live_preview", "#3DAEE9", 16), tr("ctx_preview"))
+        act_preview.setEnabled(not multi)
         act_diff = menu.addAction(get_ui_icon("repair_drift", "#1ABC9C", 16), tr("ctx_diff"))
-        act_regen = menu.addAction(get_ui_icon("gpu_cuda", "#F6B93B", 16), tr("ctx_regen"))
+        act_diff.setEnabled(not multi)
+        act_regen = menu.addAction(
+            get_ui_icon("gpu_cuda", "#F6B93B", 16), f"{tr('ctx_regen')}{suffix}"
+        )
         act_extract = None
         if self._current_mode == "movie":
+            softsub_rows = [r for r in selected_rows if self._visible_items[r].get("has_softsub") == "1"]
+            ext_sfx = f" ({len(softsub_rows)})" if multi else ""
             act_extract = menu.addAction(
-                get_ui_icon("movie_mode", "#1ABC9C", 16), tr("ctx_extract")
+                get_ui_icon("movie_mode", "#1ABC9C", 16), f"{tr('ctx_extract')}{ext_sfx}"
             )
-            act_extract.setEnabled(item.get("has_softsub") == "1")
-        act_restore = menu.addAction(get_ui_icon("backup_shield", "#1ABC9C", 16), tr("ctx_restore"))
-        act_restore.setEnabled(item.get("has_backup") == "1")
+            act_extract.setEnabled(bool(softsub_rows))
+        backup_rows = [r for r in selected_rows if self._visible_items[r].get("has_backup") == "1"]
+        rest_sfx = f" ({len(backup_rows)})" if multi else ""
+        act_restore = menu.addAction(
+            get_ui_icon("backup_shield", "#1ABC9C", 16), f"{tr('ctx_restore')}{rest_sfx}"
+        )
+        act_restore.setEnabled(bool(backup_rows))
         menu.addSeparator()
-        lang_menu = menu.addMenu(get_ui_icon("word_sync", "#3DAEE9", 16), tr("ctx_force_lang"))
+        lang_menu = menu.addMenu(
+            get_ui_icon("word_sync", "#3DAEE9", 16), f"{tr('ctx_force_lang')}{suffix}"
+        )
         lang_actions = {}
         for code in ("AUTO", "EN", "ID", "JA", "KO"):
             lang_actions[lang_menu.addAction(code)] = code.lower()
         act_manual_lyrics = menu.addAction(
             get_ui_icon("lyrics_mode", "#F6B93B", 16), tr("ctx_manual_lyrics")
         )
-        is_ignored = item.get("ignore_hallucination") == "1"
-        is_flagged = (
-            item.get("status") in ("Perlu Cek", "Needs Check", "Perlu Repair", "Needs Repair")
-            or item.get("hallucination") == "1"
-        )
+        act_manual_lyrics.setEnabled(not multi)
+
+        ignored_items = [it for it in selected_items if it.get("ignore_hallucination") == "1"]
+        flagged_items = [
+            it
+            for it in selected_items
+            if it.get("status") in ("Perlu Cek", "Needs Check", "Perlu Repair", "Needs Repair")
+            or it.get("hallucination") == "1"
+        ]
         act_mark_ok = None
-        if is_ignored:
-            act_mark_ok = menu.addAction(get_ui_icon("backup_shield", "#F6B93B", 16), tr("ctx_unmark_ok"))
-        elif is_flagged:
-            act_mark_ok = menu.addAction(get_ui_icon("backup_shield", "#1ABC9C", 16), tr("ctx_mark_ok"))
+        act_unmark_ok = None
+        if flagged_items:
+            mark_sfx = f" ({len(flagged_items)})" if multi else ""
+            act_mark_ok = menu.addAction(
+                get_ui_icon("backup_shield", "#1ABC9C", 16), f"{tr('ctx_mark_ok')}{mark_sfx}"
+            )
+        if ignored_items:
+            unmark_sfx = f" ({len(ignored_items)})" if multi else ""
+            act_unmark_ok = menu.addAction(
+                get_ui_icon("backup_shield", "#F6B93B", 16), f"{tr('ctx_unmark_ok')}{unmark_sfx}"
+            )
         menu.addSeparator()
-        act_open_dir = menu.addAction(get_ui_icon("folder_scan", "#BDC3C7", 16), tr("ctx_open_dir"))
+        act_open_dir = menu.addAction(
+            get_ui_icon("folder_scan", "#BDC3C7", 16), f"{tr('ctx_open_dir')}{suffix}"
+        )
 
         chosen = menu.exec(self.queue_table.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
         if chosen == act_preview:
-            self._preview_row(row)
+            self._preview_row(clicked_row)
         elif chosen == act_diff:
-            self._preview_row(row)
+            self._preview_row(clicked_row)
             self.preview_panel.show_diff_tab()
         elif chosen == act_regen:
-            self._generate_row(row)
+            if multi:
+                self._generate_rows(selected_rows)
+            else:
+                self._generate_row(clicked_row)
         elif act_extract is not None and chosen == act_extract:
-            self.extract_softsub_selected(single_row=row)
+            if multi:
+                softsub_targets = []
+                for r in selected_rows:
+                    it_src = self._visible_items[r]
+                    if it_src.get("has_softsub") != "1":
+                        continue
+                    t_item = dict(it_src)
+                    t_item["row"] = str(r)
+                    t_item["current_status"] = t_item["status"]
+                    t_item["original_path"] = t_item["path"]
+                    softsub_targets.append(t_item)
+                if softsub_targets:
+                    self._launch_worker(softsub_targets, repair_only=False, generate_only=False, softsub_only=True)
+            else:
+                self.extract_softsub_selected(single_row=clicked_row)
         elif chosen == act_restore:
-            self._restore_single_row(row)
+            if multi:
+                self._restore_rows(selected_rows)
+            else:
+                self._restore_single_row(clicked_row)
         elif chosen in lang_actions:
             lang_code = lang_actions[chosen]
-            dur_val = float(item.get("duration_sec") or 0.0)
-            id_key = build_media_cache_key(item.get("path", ""), dur_val)
-            save_file_override(id_key, forced_language=lang_code)
-            item["forced_language"] = lang_code
-            self.log_console.append_log(
-                tr(
-                    "override_saved_log",
-                    name=os.path.basename(item.get("path", "")),
-                    detail=f"lang={lang_code.upper()}",
+            for it in selected_items:
+                dur_val = float(it.get("duration_sec") or 0.0)
+                id_key = build_media_cache_key(it.get("path", ""), dur_val)
+                save_file_override(id_key, forced_language=lang_code)
+                it["forced_language"] = lang_code
+                self.log_console.append_log(
+                    tr(
+                        "override_saved_log",
+                        name=os.path.basename(it.get("path", "")),
+                        detail=f"lang={lang_code.upper()}",
+                    )
                 )
-            )
-        elif chosen == act_manual_lyrics:
+        elif chosen == act_manual_lyrics and not multi:
             default_q = os.path.splitext(os.path.basename(item.get("path", "")))[0]
             text_val, ok = QInputDialog.getText(
                 self,
@@ -1538,21 +1565,29 @@ class SyncLingoMainWindow(QMainWindow):
                         detail=f"manual={text_val.strip()}",
                     )
                 )
-        elif act_mark_ok is not None and chosen == act_mark_ok:
-            new_ignored = not is_ignored
-            dur_val = float(item.get("duration_sec") or 0.0)
-            id_key = build_media_cache_key(item.get("path", ""), dur_val)
-            save_file_override(id_key, ignore_hallucination="1" if new_ignored else "0")
-            self.library_index.set_ignore_hallucination(item.get("path", ""), new_ignored)
+        elif (act_mark_ok is not None and chosen == act_mark_ok) or (
+            act_unmark_ok is not None and chosen == act_unmark_ok
+        ):
+            new_ignored = chosen == act_mark_ok
+            target_list = flagged_items if new_ignored else ignored_items
             log_key = "mark_ok_saved_log" if new_ignored else "unmark_ok_saved_log"
-            self.log_console.append_log(tr(log_key, name=os.path.basename(item.get("path", ""))))
+            for it in target_list:
+                dur_val = float(it.get("duration_sec") or 0.0)
+                id_key = build_media_cache_key(it.get("path", ""), dur_val)
+                save_file_override(id_key, ignore_hallucination="1" if new_ignored else "0")
+                self.library_index.set_ignore_hallucination(it.get("path", ""), new_ignored)
+                self.log_console.append_log(tr(log_key, name=os.path.basename(it.get("path", ""))))
+            self.chip_bar.set_counts(self.library_index.get_counts())
             self._render_filtered_table()
         elif chosen == act_open_dir:
-            folder = os.path.dirname(item["path"])
-            if os.path.isdir(folder):
-                subprocess.Popen(
-                    ["xdg-open", folder], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                )
+            seen_dirs = set()
+            for it in selected_items:
+                folder = os.path.dirname(it["path"])
+                if folder and folder not in seen_dirs and os.path.isdir(folder):
+                    seen_dirs.add(folder)
+                    subprocess.Popen(
+                        ["xdg-open", folder], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                    )
 
     def _on_bilingual_toggled(self, checked: bool) -> None:
         if checked and self.toggle_target_only.isChecked():
@@ -1762,6 +1797,62 @@ class SyncLingoMainWindow(QMainWindow):
         else:
             QMessageBox.warning(self, tr("msg_backup_missing_title"), tr("msg_backup_missing_body"))
 
+    def _restore_rows(self, rows: List[int]) -> None:
+        base_folder = self.input_folder.text().strip()
+        restored = 0
+        for r in rows:
+            if not (0 <= r < len(self._visible_items)):
+                continue
+            item = self._visible_items[r]
+            if item.get("has_backup") != "1":
+                continue
+            if self.active_backup_manager.restore_file(item["path"], base_folder):
+                self.log_console.append_log(f"[RESTORE] {item['filename']}")
+                restored += 1
+        if restored:
+            self.scan_current_directory()
+        else:
+            QMessageBox.warning(self, tr("msg_backup_missing_title"), tr("msg_backup_missing_body"))
+
+    def _generate_rows(self, rows: List[int]) -> None:
+        targets: List[Dict[str, str]] = []
+        needs_confirm = False
+        for r in rows:
+            if not (0 <= r < len(self._visible_items)):
+                continue
+            item = dict(self._visible_items[r])
+            item["row"] = str(r)
+            item["current_status"] = item["status"]
+            item["original_path"] = item["path"]
+
+            media_path = item.get("media_path", "")
+            raw_ext = os.path.splitext(item["path"])[1].lower()
+            if media_path and os.path.exists(media_path):
+                item["media_path"] = media_path
+            elif raw_ext in AUDIO_EXTENSIONS or raw_ext in VIDEO_EXTENSIONS:
+                item["media_path"] = item["path"]
+            else:
+                continue
+            if raw_ext in (".lrc",) + SUBTITLE_EXTENSIONS:
+                needs_confirm = True
+            targets.append(item)
+
+        if not targets:
+            QMessageBox.warning(self, tr("msg_no_media_title"), tr("msg_no_media_body"))
+            return
+
+        if needs_confirm:
+            ans = QMessageBox.question(
+                self,
+                tr("msg_confirm_regen_title"),
+                tr("msg_confirm_regen_batch", count=len(targets)),
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+
+        self._generate_targets = targets
+        self.start_batch(repair_only=False, generate_only=True)
+
     def _generate_row(self, row: int) -> None:
         if not (0 <= row < len(self._visible_items)):
             return
@@ -1897,6 +1988,7 @@ class SyncLingoMainWindow(QMainWindow):
             "enable_bilingual": self.toggle_bilingual.isChecked(),
             "target_only": self.toggle_target_only.isChecked(),
             "use_gpu_word_sync": self.toggle_gpu_word_sync.isChecked(),
+            "lrc_profile": "bilingual_lengkap" if self.toggle_gpu_word_sync.isChecked() else "lrc_standar",
             "force_realign": self.toggle_force_realign.isChecked(),
             "enable_online_lyrics": self.toggle_online_lyrics.isChecked(),
             "enable_online_subtitles": self.toggle_online_subtitles.isChecked(),
@@ -1965,19 +2057,22 @@ class SyncLingoMainWindow(QMainWindow):
     def _on_worker_file_finished(self, row: int, path: str, new_status: str) -> None:
         if not 0 <= row < self.queue_table.rowCount():
             return
+        if 0 <= row < len(self._visible_items):
+            old_path = self._visible_items[row]["path"]
+            self._visible_items[row]["status"] = new_status
+            if path and os.path.exists(path):
+                self._visible_items[row]["path"] = path
+            base_folder = self.input_folder.text().strip()
+            target_p = self._visible_items[row]["path"]
+            bkp_p = self.active_backup_manager.get_backup_path(target_p, base_folder) if base_folder else ""
+            if bkp_p and os.path.exists(bkp_p):
+                self._visible_items[row]["has_backup"] = "1"
         badge = self.queue_table.cellWidget(row, 4)
         if isinstance(badge, StatusBadge):
             badge.set_status(new_status)
             if 0 <= row < len(self._visible_items):
                 tip_text = self._status_tooltip_for_item(self._visible_items[row])
                 badge.setToolTip(tip_text)
-        if 0 <= row < len(self._visible_items):
-            old_path = self._visible_items[row]["path"]
-            self._visible_items[row]["status"] = new_status
-            if path and os.path.exists(path):
-                self._visible_items[row]["path"] = path
-            if self.toggle_auto_backup.isChecked():
-                self._visible_items[row]["has_backup"] = "1"
             self.library_index.update_item_status(
                 old_path,
                 path,

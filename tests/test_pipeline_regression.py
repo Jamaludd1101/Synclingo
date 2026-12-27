@@ -503,7 +503,7 @@ def test_align_lrc_mood_low_coverage_falls_back_and_omits_marker(tmp_path, monke
     assert res == "OK"
     out = lrc.read_text(encoding="utf-8")
     # Every lyric line must retain <mm:ss.xx> word timestamps (no naked words after line 1)
-    lyric_lines = [ln for ln in out.splitlines() if ln.startswith("[00:")]
+    lyric_lines = [ln for ln in out.splitlines() if ln.startswith("[00:") and ln.split("]", 1)[1].strip()]
     assert len(lyric_lines) >= 4
     for ln in lyric_lines[:4]:
         assert "<" in ln, f"Line lost word timestamps: {ln}"
