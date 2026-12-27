@@ -159,7 +159,7 @@ cp AppDir/synclingo.svg AppDir/usr/share/icons/hicolor/scalable/apps/synclingo.s
 
 if command -v appimagetool >/dev/null 2>&1; then
     echo "[INFO] Mengemas SyncLingo-x86_64.AppImage..."
-    ARCH=x86_64 appimagetool AppDir dist/SyncLingo-x86_64.AppImage
+    env -u SOURCE_DATE_EPOCH ARCH=x86_64 appimagetool AppDir dist/SyncLingo-x86_64.AppImage
     echo "[OK] AppImage selesai: dist/SyncLingo-x86_64.AppImage"
     du -sh dist/SyncLingo-x86_64.AppImage
 else

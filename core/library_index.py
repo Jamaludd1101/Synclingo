@@ -124,7 +124,11 @@ def is_hallucinated_line(
     return False, ""
 
 
-def detect_file_hallucination(file_path: str, max_scan_lines: int = 120) -> Tuple[bool, str]:
+def detect_file_hallucination(
+    file_path: str,
+    max_scan_lines: int = 120,
+    reference_text: str = "",
+) -> Tuple[bool, str]:
     """Memeriksa apakah file .lrc/.srt/.ass mengandung indikasi halusinasi berulang."""
     if not file_path or not os.path.isfile(file_path):
         return False, ""
@@ -138,6 +142,20 @@ def detect_file_hallucination(file_path: str, max_scan_lines: int = 120) -> Tupl
         lines = decode_text_bytes(raw).splitlines()
     except OSError:
         return False, ""
+
+    ref_norm_tokens: Dict[str, int] = {}
+    if reference_text:
+        for _rline in reference_text.splitlines():
+            _rbody = WORD_TS_STRIP.sub("", LINE_TS_STRIP.sub("", _rline)).strip()
+            _rtoks = TOKEN_PATTERN.findall(_rbody.lower())
+            _rword, _rcnt = "", 0
+            for _rt in _rtoks:
+                if _rt == _rword:
+                    _rcnt += 1
+                else:
+                    _rword, _rcnt = _rt, 1
+                if _rcnt > ref_norm_tokens.get(_rword, 0):
+                    ref_norm_tokens[_rword] = _rcnt
 
     prev_norm = ""
     same_line_run = 0
@@ -170,6 +188,10 @@ def detect_file_hallucination(file_path: str, max_scan_lines: int = 120) -> Tupl
 
         # 1. Pengulangan kata dalam satu baris > 4x
         bad, reason = is_hallucinated_line(raw_lrc_body if ext == ".lrc" else text, max_consecutive_repeats=4)
+        if bad:
+            _m_ref = re.search(r"Pengulangan kata '([^']+)' (\d+)x", reason)
+            if _m_ref and ref_norm_tokens.get(_m_ref.group(1), 0) >= int(_m_ref.group(2)):
+                bad = False
         if bad:
             flagged_count += 1
             if not first_reason:
@@ -490,6 +512,7 @@ def validate_output_file_on_disk(
     file_path: str,
     media_duration_sec: float = 0.0,
     overrides_path: Optional[str] = None,
+    reference_text: str = "",
 ) -> Dict[str, str]:
     """
     Validator tunggal yang dijalankan baik saat pemindaian awal maupun segera setelah
@@ -506,7 +529,7 @@ def validate_output_file_on_disk(
 
     ov_path = OVERRIDES_PATH if overrides_path is None else overrides_path
     ignored_hal = has_ignore_hallucination_override(file_path, media_duration_sec, path=ov_path)
-    bad_hal, hal_reason = (False, "") if ignored_hal else detect_file_hallucination(file_path)
+    bad_hal, hal_reason = (False, "") if ignored_hal else detect_file_hallucination(file_path, reference_text=reference_text)
     if bad_hal:
         return {
             "status": "Perlu Cek",

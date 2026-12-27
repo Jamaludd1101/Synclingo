@@ -23,7 +23,7 @@ from pathlib import Path
 builtin_names = set(dir(builtins)) | {"__name__", "__file__", "__doc__", "__package__", "__spec__"}
 missing = []
 for pyf in sorted(Path(".").rglob("*.py")):
-    if "tests" in pyf.parts or "__pycache__" in pyf.parts or "build" in pyf.parts or "dist" in pyf.parts:
+    if any(p in pyf.parts for p in ("tests", "__pycache__", "build", "dist", "AppDir", "packaging", ".venv", ".git")):
         continue
     tree = ast.parse(pyf.read_text(encoding="utf-8"), filename=str(pyf))
     defined = set(builtin_names)

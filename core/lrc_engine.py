@@ -65,6 +65,441 @@ class LyricLine:
         return " ".join(w.text for w in self.words if w.text).strip()
 
 
+MIN_WORD_GAP_SEC = 0.08
+_EMPTY_TS_LINE_RE = re.compile(r"^\s*(?:\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]\s*)+$")
+
+
+def strip_trailing_blank_timestamps(lines: List[str]) -> List[str]:
+    """Menghapus baris kosong ber-timestamp (mis. [03:11.38]) di paling bawah file .lrc."""
+    out = list(lines)
+    while out:
+        tail = out[-1].strip()
+        if not tail or _EMPTY_TS_LINE_RE.match(tail):
+            out.pop()
+            continue
+        break
+    return out
+
+
+_VOWEL_GROUP_RE = re.compile(r"[aiueoyAIUEOY]+")
+_BACKING_PAREN_RE = re.compile(r"\([^()]+\)")
+
+
+def _estimate_word_weight(word: str) -> float:
+    """Estimasi bobot durasi kata berbasis suku kata (gugus vokal) dan panjang karakter."""
+    clean = re.sub(r"[^\w]", "", word or "")
+    if not clean:
+        return 1.0
+    syllables = len(_VOWEL_GROUP_RE.findall(clean))
+    return max(1.0, syllables * 0.7 + len(clean) * 0.15)
+
+
+def _is_elongated_phrase_word(word: str) -> bool:
+    """Deteksi kata vokal panjang yang boleh melebihi batas 1.2s (mis. 'ah-ah', 'dreams', 'ooh')."""
+    raw = (word or "").strip().lower()
+    if "-" in raw or "~" in raw:
+        return True
+    if re.search(r"([aiueo])\1{1,}", raw):
+        return True
+    if re.search(r"(?:ea|ee|oo|aa|oh|ah|uh|ey|ay|ow)", raw):
+        return True
+    return False
+
+
+def deduplicate_and_merge_entries(
+    entries: List[Tuple[Optional[float], Optional[str], str, str]],
+    min_line_gap: float = 0.25,
+) -> List[Tuple[Optional[float], Optional[str], str, str]]:
+    """
+    Pra-pemrosesan sebelum forced alignment:
+    - Hapus baris lirik duplikat identik pada timestamp yang sama.
+    - Gabungkan baris berbeda yang timestamp-nya identik atau selisih < 0.25s
+      menjadi 'teks_utama (teks_adlib)' atau geser kronologis bila keduanya kalimat panjang.
+    """
+    out: List[Tuple[Optional[float], Optional[str], str, str]] = []
+    for t_val, ts_str, asli, terj in entries:
+        text = (asli or "").strip()
+        if not text:
+            continue
+        if not out:
+            out.append((t_val, ts_str, text, terj))
+            continue
+
+        prev_t, prev_ts, prev_asli, prev_terj = out[-1]
+        norm_cur = re.sub(r"\W+", " ", text.lower()).strip()
+        norm_prev = re.sub(r"\W+", " ", prev_asli.lower()).strip()
+
+        if t_val is not None and prev_t is not None and abs(t_val - prev_t) < 0.05 and norm_cur == norm_prev:
+            # Duplikat identik di timestamp yang sama -> lewati
+            if not prev_terj and terj:
+                out[-1] = (prev_t, prev_ts, prev_asli, terj)
+            continue
+
+        if t_val is not None and prev_t is not None and (t_val - prev_t) < min_line_gap:
+            cur_words = text.split()
+            is_adlib = (text.startswith("(") and text.endswith(")")) or len(cur_words) <= 6
+            if is_adlib and norm_cur not in norm_prev:
+                adlib_clean = text if (text.startswith("(") and text.endswith(")")) else f"({text})"
+                merged_asli = f"{prev_asli} {adlib_clean}".strip()
+                merged_terj = prev_terj or terj
+                out[-1] = (prev_t, prev_ts, merged_asli, merged_terj)
+                continue
+            shifted_t = prev_t + min_line_gap
+            out.append((shifted_t, format_baris_ts(shifted_t), text, terj))
+            continue
+
+        out.append((t_val, ts_str, text, terj))
+    return out
+
+
+def strip_backing_vocals(text: str) -> Tuple[str, List[Tuple[int, str]]]:
+    """
+    Memisahkan teks backing vocal dalam tanda kurung (...) sementara sebelum stable-ts.
+    Mengembalikan (teks_vokal_utama, [(posisi_kata_utama, teks_paren), ...]).
+    """
+    extracted: List[Tuple[int, str]] = []
+    main_tokens: List[str] = []
+    pos = 0
+    for m in _BACKING_PAREN_RE.finditer(text or ""):
+        before = (text or "")[pos:m.start()].strip()
+        if before:
+            main_tokens.extend(before.split())
+        paren_txt = m.group(0).strip()
+        extracted.append((len(main_tokens), paren_txt))
+        pos = m.end()
+    tail = (text or "")[pos:].strip()
+    if tail:
+        main_tokens.extend(tail.split())
+    main_text = " ".join(main_tokens).strip()
+    if not main_text:
+        return (text or "").strip(), []
+    return main_text, extracted
+
+
+def reinsert_backing_vocals(
+    aligned_words: List[Tuple[Optional[float], Optional[float], str]],
+    extracted: List[Tuple[int, str]],
+    line_start_ts: Optional[float],
+    next_line_ts: Optional[float] = None,
+    min_word_gap: float = MIN_WORD_GAP_SEC,
+) -> List[Tuple[Optional[float], Optional[float], str]]:
+    """Menyisipkan kembali backing vocal (...) ke posisi aslinya dengan rentang waktu sisa menuju akhir baris."""
+    if not extracted:
+        return aligned_words
+    line_start_ts = float(line_start_ts) if line_start_ts is not None else 0.0
+    result = list(aligned_words)
+    # Sisipkan dari belakang agar indeks awal tidak bergeser
+    for anchor_idx, paren_txt in sorted(extracted, key=lambda x: x[0], reverse=True):
+        paren_tokens = paren_txt.split()
+        if not paren_tokens:
+            continue
+        insert_pos = min(max(0, anchor_idx), len(result))
+        if insert_pos > 0:
+            prev_s, prev_e, _ = result[insert_pos - 1]
+            start_t = prev_e if prev_e is not None else (prev_s + 0.15 if prev_s is not None else line_start_ts)
+        else:
+            start_t = line_start_ts
+
+        if insert_pos < len(result) and result[insert_pos][0] is not None:
+            end_t = float(result[insert_pos][0]) - 0.02
+        elif next_line_ts is not None and next_line_ts > start_t + 0.10:
+            end_t = next_line_ts - 0.03
+        else:
+            end_t = start_t + max(0.30, len(paren_tokens) * 0.14)
+
+        if end_t > start_t + 1.0:
+            end_t = start_t + 1.0
+        if end_t <= start_t + 0.05:
+            end_t = start_t + len(paren_tokens) * min_word_gap
+
+        weights = [_estimate_word_weight(tok) for tok in paren_tokens]
+        total_w = sum(weights) or 1.0
+        span = max(0.05, end_t - start_t)
+        cursor = start_t
+        new_items: List[Tuple[Optional[float], Optional[float], str]] = []
+        for tok, w in zip(paren_tokens, weights):
+            dur = span * (w / total_w)
+            new_items.append((cursor, cursor + max(0.04, dur), tok))
+            cursor += dur
+        result[insert_pos:insert_pos] = new_items
+    return result
+
+
+def trim_intro_stretch_and_word_duration(
+    words: List[Tuple[Optional[float], Optional[float], str]],
+    line_ts: Optional[float],
+    prev_line_ts: Optional[float] = None,
+    max_word_dur: float = 1.2,
+) -> Tuple[float, List[Tuple[Optional[float], Optional[float], str]]]:
+    """
+    Anti-stretch:
+    - Jika jeda kata pertama ke kata kedua > 1.0s (nempel intro/musik),
+      geser timestamp awal baris dan kata pertama ke max(prev_line_ts, t_kata2 - 0.35).
+    - Batasi durasi kata normal (bukan vokal panjang akhir frasa) maksimal 1.2s.
+    """
+    safe_line_ts = float(line_ts) if line_ts is not None else 0.0
+    safe_prev = float(prev_line_ts) if prev_line_ts is not None else 0.0
+    if not words:
+        return safe_line_ts, words
+    out = list(words)
+    n = len(out)
+    if n >= 2 and out[0][0] is not None and out[1][0] is not None:
+        gap = float(out[1][0]) - float(out[0][0])
+        if gap > 1.0:
+            new_first = max(safe_prev, float(out[1][0]) - 0.35)
+            raw_end = float(out[0][1]) if out[0][1] is not None else (new_first + 0.30)
+            new_end = min(raw_end, new_first + 0.35)
+            out[0] = (new_first, max(new_first + 0.05, new_end), out[0][2])
+            safe_line_ts = max(safe_prev, new_first)
+    line_ts = safe_line_ts
+
+    for idx in range(n):
+        ws, we, txt = out[idx]
+        if ws is None or we is None:
+            continue
+        is_last = idx == n - 1
+        if (not is_last or not _is_elongated_phrase_word(txt)) and (we - ws) > max_word_dur:
+            out[idx] = (ws, ws + max_word_dur, txt)
+    return line_ts, out
+
+
+_LINE_TS_HEAD_RE = re.compile(r"^\s*\[(\d{1,2}:\d{2}(?:\.\d{1,3})?)\](.*)$")
+_WORD_TOKEN_RE = re.compile(r"<(\d{1,2}:\d{2}(?:\.\d{1,3})?)>([^<]*)")
+_TRAILING_WORD_TAG_RE = re.compile(r"<(\d{1,2}:\d{2}(?:\.\d{1,3})?)>\s*$")
+_META_HEADER_RE = re.compile(r"^\s*\[[a-zA-Z]{2,}:[^\]]*\]\s*$")
+
+
+def _is_translation_body(body: str) -> bool:
+    t = body.strip()
+    return len(t) >= 2 and t.startswith("(") and t.endswith(")")
+
+
+def _sanitize_word_tagged_body(
+    body: str,
+    line_ts: float,
+    next_line_ts: Optional[float],
+    *,
+    emit_closing: bool,
+    min_word_gap: float = MIN_WORD_GAP_SEC,
+    min_last_word_dur: float = 0.30,
+) -> str:
+    """Memecah kluster timestamp kata kembar, merapikan spasi, dan mengatur tag penutup akhir baris."""
+    raw_matches = list(_WORD_TOKEN_RE.finditer(body))
+    if not raw_matches:
+        return " ".join(body.split())
+
+    words: List[Tuple[float, str]] = []
+    closing_ts: Optional[float] = None
+    for idx, m in enumerate(raw_matches):
+        ts_val = parse_detik(f"[{m.group(1)}]")
+        txt = m.group(2).strip()
+        if ts_val is None:
+            continue
+        if not txt and idx == len(raw_matches) - 1:
+            closing_ts = ts_val
+            continue
+        if txt:
+            # Pisahkan bila satu token memuat spasi berlebih tetapi hanya 1 tag
+            words.append((max(line_ts, ts_val), " ".join(txt.split())))
+
+    if not words:
+        return " ".join(WORD_TS_PATTERN.sub("", body).split())
+
+    # 1. Pemecah kluster timestamp kata kembar / selisih < 0.06s
+    n = len(words)
+    adjusted: List[Tuple[float, str]] = list(words)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and (adjusted[j][0] - adjusted[j - 1][0]) < 0.06:
+            j += 1
+        cluster_len = j - i
+        if cluster_len >= 2:
+            c_start = adjusted[i][0]
+            if j < n:
+                next_anchor = adjusted[j][0]
+            elif closing_ts is not None and closing_ts > c_start:
+                next_anchor = closing_ts
+            elif next_line_ts is not None and next_line_ts > c_start + 0.02:
+                next_anchor = next_line_ts - 0.02
+            else:
+                next_anchor = c_start + cluster_len * min_word_gap
+
+            available = next_anchor - c_start
+            weights = [_estimate_word_weight(adjusted[i + k][1]) for k in range(cluster_len)]
+            total_w = sum(weights) or float(cluster_len)
+            if j < n:
+                # Distribusi proporsional berbasis bobot suku kata/karakter tanpa melewati next_anchor
+                eff_span = max(0.01 * cluster_len, available)
+                cursor = c_start
+                for k in range(cluster_len):
+                    step_k = max(0.01, eff_span * (weights[k] / total_w))
+                    target = min(cursor, next_anchor - 0.01 * (cluster_len - k)) if available > 0.01 else c_start + k * 0.01
+                    adjusted[i + k] = (max(line_ts, target), adjusted[i + k][1])
+                    cursor += step_k
+            else:
+                eff_span = max(cluster_len * min_word_gap, available)
+                cursor = c_start
+                for k in range(cluster_len):
+                    step_k = max(MIN_WORD_GAP_SEC, eff_span * (weights[k] / total_w))
+                    adjusted[i + k] = (max(line_ts, cursor), adjusted[i + k][1])
+                    cursor += step_k
+        i = j
+
+    # Perbaikan baris terkompresi (DTW collapse: multi-kata selesai < 0.30s)
+    if n >= 2:
+        line_end_cand = closing_ts if (closing_ts is not None and closing_ts > adjusted[-1][0]) else adjusted[-1][0]
+        total_line_dur = line_end_cand - adjusted[0][0]
+        if total_line_dur < 0.30:
+            avail_end = (next_line_ts - 0.02) if (next_line_ts is not None and next_line_ts > line_ts + 0.04) else (adjusted[0][0] + max(0.30, n * MIN_WORD_GAP_SEC))
+            avail_span = max(0.02 * n, avail_end - adjusted[0][0])
+            w_all = [_estimate_word_weight(txt) for _, txt in adjusted]
+            w_sum = sum(w_all) or float(n)
+            cursor = adjusted[0][0]
+            rebuilt = []
+            for k, (_, txt) in enumerate(adjusted):
+                step_k = avail_span * (w_all[k] / w_sum)
+                if k > 0:
+                    min_step = MIN_WORD_GAP_SEC if avail_span >= (n * MIN_WORD_GAP_SEC) else 0.01
+                    cursor = max(cursor, rebuilt[-1][0] + min_step)
+                cap_k = avail_end - 0.01 * (n - k) if next_line_ts is not None else cursor
+                target = min(cursor, cap_k) if next_line_ts is not None else cursor
+                rebuilt.append((max(line_ts, target), txt))
+                cursor += step_k
+            adjusted = rebuilt
+
+    # Jaga monoton naik antar kata
+    for idx in range(1, n):
+        if adjusted[idx][0] < adjusted[idx - 1][0]:
+            adjusted[idx] = (adjusted[idx - 1][0] + 0.01, adjusted[idx][1])
+
+    parts = [f"{format_kata_ts(ts)}{txt}" for ts, txt in adjusted]
+
+    # 2. Durasi sorotan minimal untuk kata terakhir (profile-aware)
+    if emit_closing:
+        last_w_ts = adjusted[-1][0]
+        target_end = max(closing_ts if closing_ts is not None else 0.0, last_w_ts + min_last_word_dur)
+        if next_line_ts is not None:
+            cap = next_line_ts - 0.03
+            if cap > last_w_ts + 0.01:
+                target_end = min(target_end, cap)
+            else:
+                target_end = max(last_w_ts + 0.01, cap)
+        parts[-1] = f"{parts[-1]}{format_kata_ts(target_end)}"
+
+    return " ".join(parts)
+
+
+def sanitize_lrc_lines(
+    lines: List[str],
+    *,
+    profile: str = "bilingual_lengkap",
+    include_closing_word_tag: Optional[bool] = None,
+    keep_closing_blank: bool = False,
+    min_word_gap: float = MIN_WORD_GAP_SEC,
+    min_last_word_dur: float = 0.30,
+) -> List[str]:
+    """
+    Sanitizer/normalizer .lrc otomatis sebelum penulisan atomik ke disk:
+    1. Memecah kluster timestamp kata kembar (< 0.06s) tanpa melewati kata berikutnya.
+    2. Menjamin durasi sorotan minimal kata terakhir (0.25-0.40s, default 0.30s) saat tag penutup aktif.
+    3. Menghapus baris kosong ber-timestamp & mengurutkan baris secara kronologis.
+    4. Mengunci timestamp baris terjemahan (terjemahan) 0.00s sama dengan lirik utama,
+       tanpa tag <mm:ss.xx>, spasi tunggal antar token, dan mempertahankan header [re:stable-ts].
+    """
+    norm_prof = normalisasi_profil_lrc(profile)
+    if include_closing_word_tag is None:
+        emit_closing = norm_prof == "bilingual_lengkap"
+    else:
+        emit_closing = bool(include_closing_word_tag) and norm_prof != "lrc_standar"
+
+    headers: List[str] = []
+    # list of [line_ts, lyric_body, [translation_texts]]
+    entries: List[List[object]] = []
+    trailing_blank_ts: Optional[float] = None
+
+    for raw in lines:
+        line = raw.rstrip("\r\n")
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _META_HEADER_RE.match(stripped):
+            headers.append(stripped)
+            continue
+        m = _LINE_TS_HEAD_RE.match(stripped)
+        if not m:
+            continue
+        t_val = parse_detik(f"[{m.group(1)}]")
+        if t_val is None:
+            continue
+        body = m.group(2).strip()
+        if not body:
+            trailing_blank_ts = t_val
+            continue
+        # Baris terjemahan menempel pada baris lirik utama sebelumnya
+        if entries and _is_translation_body(body):
+            prev_ts = float(entries[-1][0])
+            if abs(t_val - prev_ts) <= 0.05:
+                clean_tr = " ".join(WORD_TS_PATTERN.sub("", body).split())
+                tr_list = entries[-1][2]
+                assert isinstance(tr_list, list)
+                tr_list.append(clean_tr)
+                continue
+        trailing_blank_ts = None
+        entries.append([max(0.0, t_val), body, []])
+
+    # Urutkan secara kronologis & jaga monotonically non-decreasing
+    entries.sort(key=lambda e: float(e[0]))
+    prev_ts = 0.0
+    for e in entries:
+        cur_ts = max(0.0, float(e[0]), prev_ts)
+        e[0] = cur_ts
+        prev_ts = cur_ts
+
+    out: List[str] = [f"{h}\n" for h in headers]
+    for idx, e in enumerate(entries):
+        line_ts = float(e[0])
+        body = str(e[1])
+        tr_list = e[2]
+        assert isinstance(tr_list, list)
+        next_line_ts = float(entries[idx + 1][0]) if idx + 1 < len(entries) else None
+        if norm_prof == "lrc_standar":
+            clean_body = " ".join(WORD_TS_PATTERN.sub("", body).split())
+        else:
+            clean_body = _sanitize_word_tagged_body(
+                body,
+                line_ts,
+                next_line_ts,
+                emit_closing=emit_closing,
+                min_word_gap=min_word_gap,
+                min_last_word_dur=min_last_word_dur,
+            )
+        ts_str = format_baris_ts(line_ts)
+        out.append(f"{ts_str} {clean_body}\n")
+        for tr_txt in tr_list:
+            out.append(f"{ts_str} {tr_txt}\n")
+
+        # Sisipkan baris kosong penanda jeda instrumen panjang di tengah lagu (> 3.5s)
+        if next_line_ts is not None and norm_prof != "lrc_standar":
+            _end_m = _TRAILING_WORD_TAG_RE.search(clean_body)
+            _line_end = parse_detik(f"[{_end_m.group(1)}]") if _end_m else None
+            if _line_end is None:
+                _all_m = list(_WORD_TOKEN_RE.finditer(clean_body))
+                _last_start = parse_detik(f"[{_all_m[-1].group(1)}]") if _all_m else line_ts
+                _line_end = (_last_start if _last_start is not None else line_ts) + min_last_word_dur
+            _gap = next_line_ts - _line_end
+            if _gap > 3.5:
+                _break_ts = min(_line_end + 0.05, next_line_ts - 0.02)
+                if _break_ts > line_ts:
+                    out.append(f"{format_baris_ts(_break_ts)}\n")
+
+    if keep_closing_blank and norm_prof != "lrc_standar" and trailing_blank_ts is not None:
+        final_ts = max(trailing_blank_ts, prev_ts)
+        out.append(f"{format_closing_timestamp(final_ts, prev_ts)}\n")
+
+    return out
+
+
 def export_universal_lrc(
     lines: List[LyricLine],
     *,
@@ -104,14 +539,15 @@ def export_universal_lrc(
         if norm_prof == "lrc_standar" or not ln.words:
             body = ln.plain_text
         else:
-            prev_word_s = baked_line_s
+            prev_word_s: Optional[float] = None
             word_parts: List[str] = []
             last_end_s = baked_line_s
             for w in ln.words:
                 w_text = (w.text or "").strip()
                 if not w_text:
                     continue
-                ws = max(baked_line_s, apply_lrc_offset(float(w.start), offset_ms), prev_word_s)
+                raw_ws = max(baked_line_s, apply_lrc_offset(float(w.start), offset_ms))
+                ws = raw_ws if prev_word_s is None else max(raw_ws, prev_word_s + MIN_WORD_GAP_SEC)
                 we = max(ws, apply_lrc_offset(float(w.end), offset_ms))
                 prev_word_s = ws
                 last_end_s = max(last_end_s, we)
@@ -666,7 +1102,7 @@ class LRCEngine:
         create_backup: bool = True,
         stop_check: Optional[Callable[[], bool]] = None,
         profile: LRCProfile = "bilingual_lengkap",
-        keep_closing_blank: bool = True,
+        keep_closing_blank: bool = False,
     ) -> bool:
         """
         Memproses satu file .lrc untuk terjemahan bilingual & penyisipan
@@ -704,6 +1140,14 @@ class LRCEngine:
                 output_lines.append(f"{timestamp} {body}")
 
             if changed:
+                output_lines = [
+                    ln.rstrip("\n")
+                    for ln in sanitize_lrc_lines(
+                        output_lines,
+                        profile=profile,
+                        keep_closing_blank=keep_closing_blank,
+                    )
+                ]
                 self.backup_manager.atomic_write_lines(
                     lrc_path,
                     [ln + "\n" for ln in output_lines],
@@ -845,6 +1289,11 @@ class LRCEngine:
                 f"{format_closing_timestamp(t_akhir_terhitung, waktu_timestamp_sebelumnya)}\n"
             )
 
+        baru = sanitize_lrc_lines(
+            baru,
+            profile=profile,
+            keep_closing_blank=keep_closing_blank,
+        )
         self.backup_manager.atomic_write_lines(
             lrc_path,
             baru,
@@ -864,7 +1313,7 @@ class LRCEngine:
         enable_word_sync: bool = True,
         create_backup: bool = True,
         profile: LRCProfile = "bilingual_lengkap",
-        keep_closing_blank: bool = True,
+        keep_closing_blank: bool = False,
     ) -> bool:
         """Memperbarui file LRC bilingual eksisting dengan tempo adaptif & tag penutup."""
         profile = normalisasi_profil_lrc(profile)
@@ -989,6 +1438,11 @@ class LRCEngine:
             self._log(f"[LEWATI - SUDAH OPTIMAL] {nama}")
             return False
 
+        baru = sanitize_lrc_lines(
+            baru,
+            profile=profile,
+            keep_closing_blank=keep_closing_blank,
+        )
         self.backup_manager.atomic_write_lines(
             lrc_path,
             baru,

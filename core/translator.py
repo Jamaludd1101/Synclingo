@@ -364,9 +364,15 @@ class MultiProviderTranslator:
         sumber: str = "auto",
         target_lang: Optional[str] = None,
         stop_check: Optional[Callable[[], bool]] = None,
+        song_context: Optional[Dict[str, str]] = None,
     ) -> List[str]:
         """Menerjemahkan daftar baris secara efisien (batch terlebih dahulu lalu satuan)."""
         tgt = target_lang or self.target_lang
+        if song_context:
+            title = (song_context.get("title") or "").strip()
+            artist = (song_context.get("artist") or "").strip()
+            if title or artist:
+                self._log(f"    [KONTEKS LAGU] {artist} — {title}" if artist and title else f"    [KONTEKS LAGU] {title or artist}")
 
         unik = list(dict.fromkeys(daftar))
         with _CACHE_LOCK:
@@ -408,6 +414,7 @@ class MultiProviderTranslator:
         source_lang: str = "auto",
         target_lang: Optional[str] = None,
         stop_check: Optional[Callable[[], bool]] = None,
+        song_context: Optional[Dict[str, str]] = None,
     ) -> List[str]:
         """Alias grup batch; fallback satuan tetap memakai circuit breaker seluruh provider."""
         return self.translate_many(
@@ -415,6 +422,7 @@ class MultiProviderTranslator:
             sumber=source_lang,
             target_lang=target_lang,
             stop_check=stop_check,
+            song_context=song_context,
         )
 
     def update_entry(self, key: str, value: str) -> None:

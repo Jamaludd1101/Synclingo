@@ -821,8 +821,20 @@ class BatchProcessWorker(QThread):
                                     _dur_sec = float(item.get("duration_sec") or 0.0)
                                 except (TypeError, ValueError):
                                     _dur_sec = 0.0
+                                _ref_txt = ""
+                                try:
+                                    _bkp_p = self.gpu_aligner.backup_manager.get_backup_path(
+                                        result_path, base_folder
+                                    )
+                                    if _bkp_p and os.path.isfile(_bkp_p):
+                                        with open(_bkp_p, "r", encoding="utf-8", errors="ignore") as _bf:
+                                            _ref_txt = _bf.read(64 * 1024)
+                                except Exception:
+                                    _ref_txt = ""
                                 disk_check = validate_output_file_on_disk(
-                                    result_path, media_duration_sec=_dur_sec
+                                    result_path,
+                                    media_duration_sec=_dur_sec,
+                                    reference_text=_ref_txt,
                                 )
                                 if disk_check.get("valid") == "0":
                                     new_status = "Perlu Cek"

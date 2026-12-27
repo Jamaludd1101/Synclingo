@@ -42,7 +42,14 @@ from .lrc_engine import (
     format_baris_terjemahan,
     format_baris_ts,
     format_kata_ts,
+    MIN_WORD_GAP_SEC,
     format_closing_timestamp,
+    deduplicate_and_merge_entries,
+    reinsert_backing_vocals,
+    sanitize_lrc_lines,
+    strip_backing_vocals,
+    trim_intro_stretch_and_word_duration,
+    strip_trailing_blank_timestamps,
     format_lrc_metadata_headers,
     hitung_kecepatan_vokal,
     normalisasi_profil_lrc,
@@ -58,6 +65,12 @@ from .srt_engine import (
     wrap_subtitle_lines,
 )
 from .translator import MultiProviderTranslator
+
+WHISPER_LYRICS_INITIAL_PROMPT = (
+    "Lyrics transcription with clean line breaks, standard capitalization, "
+    "minimal punctuation, and background vocals or ad-libs enclosed in "
+    "parentheses like (yeah) or (oh-oh)."
+)
 
 # Referensi modul berat tetap None saat cold-start (lazy import)
 torch = None
@@ -857,7 +870,7 @@ class GPUForcedAligner:
         fmt: str,
         metadata: Optional[Dict[str, object]] = None,
         profile: LRCProfile = "bilingual_lengkap",
-        keep_closing_blank: bool = True,
+        keep_closing_blank: bool = False,
         include_closing_word_tag: bool = False,
     ) -> str:
         """Memformat daftar segmen bersih menjadi teks .lrc, .srt, atau .ass."""
@@ -902,7 +915,7 @@ class GPUForcedAligner:
         lrc_lines.append(f"{TAG_MARKER_GPU}\n")
         last_end: Optional[float] = None
         last_written_line_ts: Optional[float] = None
-        previous_word_time: Optional[float] = None
+        previous_word_start: Optional[float] = None
         for seg in segments:
             start = seg["start"]
             text = seg["text"].strip()
@@ -913,15 +926,17 @@ class GPUForcedAligner:
             words = seg.get("words") or []
             if words:
                 parts: List[str] = []
+                previous_word_start = None
                 for idx_w, w in enumerate(words):
                     w_text = str(w.get("word", "")).strip()
                     w_start = float(w.get("start", start))
                     w_end = float(w.get("end", w_start + 0.1))
                     if w_text:
-                        if profile == "karaoke_bersih":
-                            if previous_word_time is not None:
-                                w_start = max(w_start, previous_word_time + 0.02)
-                            w_end = max(w_end, w_start + 0.02)
+                        if profile != "lrc_standar":
+                            w_start = max(w_start, float(start))
+                            if previous_word_start is not None:
+                                w_start = max(w_start, previous_word_start + MIN_WORD_GAP_SEC)
+                            w_end = max(w_end, w_start + MIN_WORD_GAP_SEC)
                         if idx_w == len(words) - 1:
                             if profile == "lrc_standar":
                                 parts.append(w_text)
@@ -935,7 +950,7 @@ class GPUForcedAligner:
                                 parts.append(w_text)
                             else:
                                 parts.append(f"{format_kata_ts(w_start)}{w_text}")
-                        previous_word_time = w_end
+                        previous_word_start = w_start
                 if parts:
                     text = " ".join(parts)
             lrc_lines.append(f"{format_baris_ts(start)} {text}\n")
@@ -944,6 +959,14 @@ class GPUForcedAligner:
             return ""
         if profile != "lrc_standar" and keep_closing_blank and last_end is not None:
             lrc_lines.append(f"{format_closing_timestamp(last_end + 0.30, last_written_line_ts)}\n")
+        lrc_lines = sanitize_lrc_lines(
+            lrc_lines,
+            profile=profile,
+            include_closing_word_tag=(
+                True if (profile == "bilingual_lengkap" or include_closing_word_tag) else False
+            ),
+            keep_closing_blank=keep_closing_blank,
+        )
         return "".join(lrc_lines)
 
     def _load_audio_as_float32(self, media_path: str) -> "Optional[object]":
@@ -985,6 +1008,79 @@ class GPUForcedAligner:
         self.last_audio_error = "FFmpeg gagal mengekstrak audio menjadi WAV 16 kHz mono"
         return None
 
+    @staticmethod
+    def _torch_jit_load_available() -> bool:
+        try:
+            import torch
+            return callable(getattr(getattr(torch, "jit", None), "load", None))
+        except Exception:
+            return False
+
+    def _run_stable_ts_align(self, audio_input, payload_teks: str, kode_bahasa: Optional[str]):
+        """Menjalankan stable-ts align dengan fallback aman jika VAD/Silero/torch.jit.load tidak tersedia."""
+        base_kwargs = {
+            "language": kode_bahasa,
+            "regroup": False,
+            "verbose": False,
+            "initial_prompt": WHISPER_LYRICS_INITIAL_PROMPT,
+        }
+        if self._torch_jit_load_available():
+            try:
+                return self._model.align(
+                    audio_input,
+                    payload_teks,
+                    **base_kwargs,
+                    vad=True,
+                    suppress_silence=True,
+                )
+            except (TypeError, AttributeError, ImportError) as exc:
+                self._log(f"[INFO] VAD Silero dilewati ({exc}); lanjut dengan suppress_silence=True.")
+            except Exception as exc:
+                msg = str(exc).lower()
+                if any(k in msg for k in ("torch.jit", "silero", "vad", "hub")):
+                    self._log(f"[INFO] VAD Silero tidak tersedia ({exc}); lanjut dengan suppress_silence=True.")
+                else:
+                    raise
+        try:
+            return self._model.align(
+                audio_input,
+                payload_teks,
+                **base_kwargs,
+                suppress_silence=True,
+            )
+        except TypeError:
+            try:
+                return self._model.align(
+                    audio_input,
+                    payload_teks,
+                    **base_kwargs,
+                )
+            except TypeError:
+                minimal_kwargs = {k: v for k, v in base_kwargs.items() if k != "initial_prompt"}
+                return self._model.align(
+                    audio_input,
+                    payload_teks,
+                    **minimal_kwargs,
+                )
+
+    def _load_wav_pcm_float32(self, wav_path: str):
+        """Membaca file WAV PCM 16-bit mono 16kHz langsung ke numpy float32 tanpa subprocess ffmpeg."""
+        if not wav_path or not wav_path.lower().endswith(".wav") or not os.path.isfile(wav_path):
+            return None
+        try:
+            import wave
+            import numpy as np
+            with wave.open(wav_path, "rb") as wf:
+                if wf.getsampwidth() != 2 or wf.getnchannels() != 1:
+                    return None
+                raw = wf.readframes(wf.getnframes())
+            if not raw:
+                return None
+            return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        except Exception as exc:
+            self._log(f"[AUDIO] Fallback baca WAV langsung gagal ({os.path.basename(wav_path)}): {exc}")
+            return None
+
     def _run_transcribe_once(
         self,
         media_path: str,
@@ -1019,6 +1115,7 @@ class GPUForcedAligner:
                 "vad_filter": bool(vad_enabled),
                 "beam_size": 5,
                 "no_speech_threshold": (0.6 if strict_vad else 0.45) if vad_enabled else 0.85,
+                "initial_prompt": WHISPER_LYRICS_INITIAL_PROMPT,
             }
             if vad_enabled:
                 if sensitive_movie_vad:
@@ -1082,6 +1179,10 @@ class GPUForcedAligner:
                 wav_candidate = os.path.join(tmp_wav_ctx.name, "input_16k.wav")
                 if self._extract_audio_chunk(media_path, wav_candidate, 0.0, 14400.0, 0):
                     src_for_st = wav_candidate
+            if isinstance(src_for_st, str) and src_for_st.lower().endswith(".wav"):
+                pcm_arr = self._load_wav_pcm_float32(src_for_st)
+                if pcm_arr is not None:
+                    src_for_st = pcm_arr
         try:
             kwargs = {
                 "language": language,
@@ -1174,7 +1275,7 @@ class GPUForcedAligner:
         chunk_progress_callback: Optional[Callable[[int, int, float], None]] = None,
         vad_enabled: bool = True,
         profile: LRCProfile = "bilingual_lengkap",
-        keep_closing_blank: bool = True,
+        keep_closing_blank: bool = False,
     ) -> Optional[str]:
         """
         Mentranskripsi audio/video menjadi .lrc, .srt, atau .ass dengan:
@@ -1507,7 +1608,7 @@ class GPUForcedAligner:
         create_backup: bool = True,
         stop_check: Optional[Callable[[], bool]] = None,
         profile: LRCProfile = "bilingual_lengkap",
-        keep_closing_blank: bool = True,
+        keep_closing_blank: bool = False,
     ) -> Optional[str]:
         """
         Memprioritaskan lirik tertanam (embedded lyrics) untuk langsung melakukan
@@ -1739,7 +1840,7 @@ class GPUForcedAligner:
         create_backup: bool = True,
         stop_check: Optional[Callable[[], bool]] = None,
         profile: LRCProfile = "bilingual_lengkap",
-        keep_closing_blank: bool = True,
+        keep_closing_blank: bool = False,
         include_closing_word_tag: bool = False,
     ) -> str:
         """
@@ -1768,20 +1869,25 @@ class GPUForcedAligner:
             self._log(f"[LEWATI - SUDAH GPU ALIGN] {nama}")
             return "SKIPPED"
 
+        entri = deduplicate_and_merge_entries(entri)
         indeks_berisi: List[int] = []
         teks_untuk_align: List[str] = []
         baris_beranchor: List[str] = []
+        peta_backing_vocal: Dict[int, List[Tuple[int, str]]] = {}
         t_sebelumnya = -1.0
         semua_punya_ts = True
 
         for i, (t_detik, _, asli, _) in enumerate(entri):
             if asli and asli.lower() not in SKIP_WORDS and re.search(r"\w", asli):
+                main_text, backing_parts = strip_backing_vocals(asli)
                 indeks_berisi.append(i)
-                teks_untuk_align.append(asli)
+                teks_untuk_align.append(main_text)
+                if backing_parts:
+                    peta_backing_vocal[i] = backing_parts
                 if t_detik is not None:
                     t_anchor = max(t_detik, t_sebelumnya + 0.02)
                     t_sebelumnya = t_anchor
-                    baris_beranchor.append(f"{format_baris_ts(t_anchor)} {asli}")
+                    baris_beranchor.append(f"{format_baris_ts(t_anchor)} {main_text}")
                 else:
                     semua_punya_ts = False
 
@@ -1825,12 +1931,34 @@ class GPUForcedAligner:
                 if not entri[idx_e][3]
             ]
             if belum_terj:
-                hasil_terj = self.translator.translate_many(
-                    [t for _, t in belum_terj],
-                    sumber=kode_bahasa,
-                    target_lang=target_lang,
-                    stop_check=stop_check,
-                )
+                song_title = ""
+                song_artist = ""
+                for _mh in meta_header:
+                    _ml = _mh.strip()
+                    if _ml.lower().startswith("[ti:") and _ml.endswith("]"):
+                        song_title = _ml[4:-1].strip()
+                    elif _ml.lower().startswith("[ar:") and _ml.endswith("]"):
+                        song_artist = _ml[4:-1].strip()
+                song_ctx = {
+                    "title": song_title,
+                    "artist": song_artist,
+                    "full_lyrics": "\n".join(entri[idx_e][2] for idx_e in indeks_berisi),
+                }
+                try:
+                    hasil_terj = self.translator.translate_many(
+                        [t for _, t in belum_terj],
+                        sumber=kode_bahasa,
+                        target_lang=target_lang,
+                        stop_check=stop_check,
+                        song_context=song_ctx,
+                    )
+                except TypeError:
+                    hasil_terj = self.translator.translate_many(
+                        [t for _, t in belum_terj],
+                        sumber=kode_bahasa,
+                        target_lang=target_lang,
+                        stop_check=stop_check,
+                    )
                 if len(hasil_terj) == len(belum_terj):
                     for (idx_e, _), terj in zip(belum_terj, hasil_terj):
                         peta_terj_baru[idx_e] = terj
@@ -1902,14 +2030,19 @@ class GPUForcedAligner:
                         all_words=lambda _words=fw_words: _words,
                     )
                 else:
+                    # Muat WAV PCM langsung ke numpy float32 agar stable-ts tidak memanggil ffmpeg
+                    # dengan LD_LIBRARY_PATH PyInstaller (penyebab error "FFmpeg failed to read").
+                    st_align_audio = align_input
+                    if isinstance(align_input, str) and align_input.lower().endswith(".wav"):
+                        pcm_arr = self._load_wav_pcm_float32(align_input)
+                        if pcm_arr is not None:
+                            st_align_audio = pcm_arr
                     try:
                         with self._inference_ctx():
-                            hasil_align = self._model.align(
-                                align_input,
+                            hasil_align = self._run_stable_ts_align(
+                                st_align_audio,
                                 payload_teks,
-                                language=kode_bahasa,
-                                regroup=False,
-                                verbose=False,
+                                kode_bahasa,
                             )
                     except Exception as exc:
                         if not (self._loaded_device == "cuda" and _is_cuda_oom(exc)):
@@ -1918,12 +2051,10 @@ class GPUForcedAligner:
                         self.unload_model()
                         self.ensure_model_loaded(model_name=model_name, device="cpu", prefer_faster=False)
                         with self._inference_ctx():
-                            hasil_align = self._model.align(
-                                align_input,
+                            hasil_align = self._run_stable_ts_align(
+                                st_align_audio,
                                 payload_teks,
-                                language=kode_bahasa,
-                                regroup=False,
-                                verbose=False,
+                                kode_bahasa,
                             )
 
             if stop_check and stop_check():
@@ -1958,6 +2089,8 @@ class GPUForcedAligner:
             waktu_selesai_terakhir: Optional[float] = None
             aligned_lines_count = 0
             fallback_lines_count = 0
+            low_cov_count = 0
+            drift_count = 0
             kecepatan_fallback = hitung_kecepatan_vokal(
                 [(t, teks) for t, _, teks, _ in entri if teks]
             )
@@ -2000,6 +2133,10 @@ class GPUForcedAligner:
                 )
                 if low_coverage_fallback or drift_fallback:
                     fallback_lines_count += 1
+                    if low_coverage_fallback:
+                        low_cov_count += 1
+                    if drift_fallback:
+                        drift_count += 1
                     t_fallback = t_orig if t_orig is not None else t_baris
                     if prev_line_ts is not None and t_fallback < prev_line_ts:
                         t_fallback = enforce_monotonic_timestamp(t_fallback, prev_line_ts, min_step=0.0)
@@ -2028,10 +2165,22 @@ class GPUForcedAligner:
                         )
                     continue
 
+                t_baris, daftar_kata = trim_intro_stretch_and_word_duration(
+                    daftar_kata, t_baris, prev_line_ts, max_word_dur=1.2
+                )
+                if i in peta_backing_vocal:
+                    _next_ts_cand = None
+                    for _j in range(i + 1, len(entri)):
+                        if entri[_j][0] is not None and entri[_j][0] > t_baris:
+                            _next_ts_cand = entri[_j][0]
+                            break
+                    daftar_kata = reinsert_backing_vocals(
+                        daftar_kata, peta_backing_vocal[i], t_baris, next_line_ts=_next_ts_cand
+                    )
                 aligned_lines_count += 1
                 ts_baris = format_baris_ts(t_baris)
                 potongan: List[str] = []
-                previous_word_time: Optional[float] = None
+                previous_word_start: Optional[float] = None
                 for idx_k, (w_start, w_end, k_teks) in enumerate(daftar_kata):
                     if w_start is None:
                         if profile == "lrc_standar":
@@ -2039,15 +2188,15 @@ class GPUForcedAligner:
                             continue
                         w_start = max(
                             t_baris,
-                            (previous_word_time + 0.02) if previous_word_time is not None else t_baris,
+                            (previous_word_start + MIN_WORD_GAP_SEC) if previous_word_start is not None else t_baris,
                         )
                         w_end = w_start + 0.15
                     w_start = max(w_start, t_baris)
-                    if profile == "karaoke_bersih" and previous_word_time is not None:
-                        w_start = max(w_start, previous_word_time + 0.02)
+                    if profile != "lrc_standar" and previous_word_start is not None:
+                        w_start = max(w_start, previous_word_start + MIN_WORD_GAP_SEC)
                     if idx_k == len(daftar_kata) - 1 and w_end is not None:
-                        if profile == "karaoke_bersih":
-                            w_end = max(w_end, w_start + 0.02)
+                        if profile != "lrc_standar":
+                            w_end = max(w_end, w_start + MIN_WORD_GAP_SEC)
                         if profile == "lrc_standar":
                             potongan.append(k_teks)
                         elif profile == "karaoke_bersih" and not include_closing_word_tag:
@@ -2060,7 +2209,7 @@ class GPUForcedAligner:
                             potongan.append(k_teks)
                         else:
                             potongan.append(f"{format_kata_ts(w_start)}{k_teks}")
-                    previous_word_time = w_end if w_end is not None else w_start
+                    previous_word_start = w_start
 
                 prev_line_ts = t_baris
                 baru_isi.append(f"{ts_baris} {' '.join(potongan)}\n")
@@ -2076,7 +2225,8 @@ class GPUForcedAligner:
                 total_checked = aligned_lines_count + fallback_lines_count
                 self.last_align_used_fallback = True
                 self.last_align_fallback_reason = (
-                    f"Fallback {fallback_lines_count}/{total_checked} baris"
+                    f"Fallback {fallback_lines_count}/{total_checked} baris "
+                    f"(cov={low_cov_count}, drift={drift_count}, off={median_intro_offset:+.2f}s)"
                 )
             baru.extend(baru_isi)
 
@@ -2089,6 +2239,15 @@ class GPUForcedAligner:
                 baru.append(
                     f"{format_closing_timestamp(waktu_selesai_terakhir + 0.30, previous_line)}\n"
                 )
+
+            baru = sanitize_lrc_lines(
+                baru,
+                profile=profile,
+                include_closing_word_tag=(
+                    True if (profile == "bilingual_lengkap" or include_closing_word_tag) else False
+                ),
+                keep_closing_blank=keep_closing_blank,
+            )
 
             self.backup_manager.atomic_write_lines(
                 lrc_path,
