@@ -224,6 +224,39 @@ def read_embedded_lyrics(media_path: str | Path) -> str:
     return "\n".join(v.strip() for v in values if v and v.strip()).strip()
 
 
+def strip_embedded_lyrics(media_path: str | Path) -> bool:
+    """
+    Menghapus seluruh tag lirik tertanam (LYRICS / UNSYNCEDLYRICS / USLT / SYLT / ©lyr)
+    dari file audio agar tidak bertabrakan dengan file .lrc eksternal di pemutar musik.
+    """
+    path = Path(media_path)
+    if MutagenFile is None or not path.is_file() or path.suffix.lower() in VIDEO_EXTENSIONS:
+        return False
+    try:
+        audio = MutagenFile(path, easy=False)
+    except Exception:
+        return False
+    if audio is None or not getattr(audio, "tags", None):
+        return False
+
+    tags = audio.tags
+    keys_to_remove = [
+        k for k in list(tags.keys())
+        if str(k).upper().startswith("USLT")
+        or str(k).upper().startswith("SYLT")
+        or str(k).upper() in {"LYRICS", "UNSYNCEDLYRICS", "©LYR"}
+    ]
+    if not keys_to_remove:
+        return False
+    try:
+        for k in keys_to_remove:
+            del tags[k]
+        audio.save()
+        return True
+    except Exception:
+        return False
+
+
 def select_whisper_model(
     media_path: str | Path,
     *,

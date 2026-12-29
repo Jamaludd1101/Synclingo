@@ -1448,6 +1448,10 @@ class SyncLingoMainWindow(QMainWindow):
             get_ui_icon("gpu_cuda", "#F6B93B", 16), f"{tr('ctx_regen')}{suffix}"
         )
         act_extract = None
+        act_strip_sub = None
+        act_strip_lyrics = None
+        softsub_rows = []
+        emb_lyrics_rows = []
         if self._current_mode == "movie":
             softsub_rows = [r for r in selected_rows if self._visible_items[r].get("has_softsub") == "1"]
             ext_sfx = f" ({len(softsub_rows)})" if multi else ""
@@ -1455,6 +1459,17 @@ class SyncLingoMainWindow(QMainWindow):
                 get_ui_icon("movie_mode", "#1ABC9C", 16), f"{tr('ctx_extract')}{ext_sfx}"
             )
             act_extract.setEnabled(bool(softsub_rows))
+            act_strip_sub = menu.addAction(
+                get_ui_icon("repair_drift", "#E74C3C", 16), f"{tr('ctx_strip_softsub')}{ext_sfx}"
+            )
+            act_strip_sub.setEnabled(bool(softsub_rows))
+        else:
+            emb_lyrics_rows = [r for r in selected_rows if self._visible_items[r].get("has_embedded_lyrics") == "1"]
+            emb_sfx = f" ({len(emb_lyrics_rows)})" if multi else ""
+            act_strip_lyrics = menu.addAction(
+                get_ui_icon("repair_drift", "#E74C3C", 16), f"{tr('ctx_strip_embedded_lyrics')}{emb_sfx}"
+            )
+            act_strip_lyrics.setEnabled(bool(emb_lyrics_rows))
         backup_rows = [r for r in selected_rows if self._visible_items[r].get("has_backup") == "1"]
         rest_sfx = f" ({len(backup_rows)})" if multi else ""
         act_restore = menu.addAction(
@@ -1526,6 +1541,38 @@ class SyncLingoMainWindow(QMainWindow):
                     self._launch_worker(softsub_targets, repair_only=False, generate_only=False, softsub_only=True)
             else:
                 self.extract_softsub_selected(single_row=clicked_row)
+        elif act_strip_sub is not None and chosen == act_strip_sub:
+            strip_targets = []
+            for r in softsub_rows:
+                t_item = dict(self._visible_items[r])
+                t_item["row"] = str(r)
+                t_item["current_status"] = t_item["status"]
+                t_item["original_path"] = t_item["path"]
+                strip_targets.append(t_item)
+            if strip_targets:
+                ans = QMessageBox.question(
+                    self,
+                    tr("msg_confirm_strip_sub_title"),
+                    tr("msg_confirm_strip_sub_body", count=len(strip_targets)),
+                )
+                if ans == QMessageBox.StandardButton.Yes:
+                    self._launch_worker(strip_targets, repair_only=False, generate_only=False, softsub_only=False, strip_sub_only=True)
+        elif act_strip_lyrics is not None and chosen == act_strip_lyrics:
+            strip_targets = []
+            for r in emb_lyrics_rows:
+                t_item = dict(self._visible_items[r])
+                t_item["row"] = str(r)
+                t_item["current_status"] = t_item["status"]
+                t_item["original_path"] = t_item["path"]
+                strip_targets.append(t_item)
+            if strip_targets:
+                ans = QMessageBox.question(
+                    self,
+                    tr("msg_confirm_strip_lyrics_title"),
+                    tr("msg_confirm_strip_lyrics_body", count=len(strip_targets)),
+                )
+                if ans == QMessageBox.StandardButton.Yes:
+                    self._launch_worker(strip_targets, repair_only=False, generate_only=False, softsub_only=False, strip_lyrics_only=True)
         elif chosen == act_restore:
             if multi:
                 self._restore_rows(selected_rows)
@@ -1973,6 +2020,8 @@ class SyncLingoMainWindow(QMainWindow):
         repair_only: bool,
         generate_only: bool,
         softsub_only: bool,
+        strip_sub_only: bool = False,
+        strip_lyrics_only: bool = False,
     ) -> None:
         config = {
             "mode": self._current_mode,
@@ -1981,6 +2030,8 @@ class SyncLingoMainWindow(QMainWindow):
             "dry_run": bool(getattr(self, "_dry_run_mode", False)),
             "generate_only": generate_only,
             "extract_softsub_only": softsub_only,
+            "strip_softsub_only": strip_sub_only,
+            "strip_embedded_lyrics_only": strip_lyrics_only,
             "whisper_model": self.combo_whisper_model.currentData() or "small",
             "device": self._device,
             "source_lang": self.combo_src_lang.currentData(),

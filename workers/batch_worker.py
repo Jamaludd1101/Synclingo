@@ -36,12 +36,14 @@ from ..core.model_selector import (
     MODEL_TURBO,
     group_items_by_model,
     read_embedded_lyrics,
+    strip_embedded_lyrics,
 )
 from ..core.srt_engine import (
     SUBTITLE_EXTENSIONS,
     VIDEO_EXTENSIONS,
     SRTEngine,
     extract_softsub_only,
+    strip_embedded_subtitles,
     probe_audio_tracks,
     scan_movie_directory,
     select_best_audio_track,
@@ -359,6 +361,8 @@ class BatchProcessWorker(QThread):
         repair_only = bool(self.config.get("repair_only", False))
         generate_only = bool(self.config.get("generate_only", False))
         softsub_only = bool(self.config.get("extract_softsub_only", False))
+        strip_sub_only = bool(self.config.get("strip_softsub_only", False))
+        strip_lyrics_only = bool(self.config.get("strip_embedded_lyrics_only", False))
         auto_backup = bool(self.config.get("auto_backup", True))
         whisper_model = str(
             self.config.get("whisper_model", MODEL_TURBO if mode == "movie" else MODEL_SMALL)
@@ -417,7 +421,7 @@ class BatchProcessWorker(QThread):
             generate_only=generate_only,
             repair_only=repair_only,
             use_gpu_word_sync=use_gpu_word_sync,
-            softsub_only=softsub_only,
+            softsub_only=(softsub_only or strip_sub_only or strip_lyrics_only),
             default_model=whisper_model,
             overrides=model_overrides,
         )
@@ -510,6 +514,8 @@ class BatchProcessWorker(QThread):
                         extracted = extract_softsub_only(
                             video_path=video_target,
                             log_callback=self.log_emitted.emit,
+                            source_lang=source_lang,
+                            target_lang=target_lang,
                         )
                         if extracted:
                             result_path = extracted
@@ -519,6 +525,42 @@ class BatchProcessWorker(QThread):
                             dilewati += 1
                             new_status = current_status
                         self.file_finished.emit(row_idx, result_path, new_status)
+                        continue
+
+                    if strip_sub_only:
+                        video_target = item.get("media_path", "") or file_path
+                        ext_sub = file_path if os.path.splitext(file_path)[1].lower() in SUBTITLE_EXTENSIONS else None
+                        ok_strip = strip_embedded_subtitles(
+                            video_path=video_target,
+                            required_external_sub=ext_sub,
+                            log_callback=self.log_emitted.emit,
+                        )
+                        if ok_strip:
+                            sukses += 1
+                        else:
+                            dilewati += 1
+                        self.file_finished.emit(row_idx, result_path, current_status)
+                        continue
+
+                    if strip_lyrics_only:
+                        audio_target = item.get("media_path", "") or file_path
+                        lrc_cand = file_path if os.path.splitext(file_path)[1].lower() == ".lrc" else f"{os.path.splitext(audio_target)[0]}.lrc"
+                        if not os.path.isfile(lrc_cand) or os.path.getsize(lrc_cand) <= 0:
+                            self.log_emitted.emit(
+                                f"[LEWATI - HAPUS LIRIK] File .lrc eksternal belum ada/kosong untuk {os.path.basename(audio_target)}"
+                            )
+                            dilewati += 1
+                        elif strip_embedded_lyrics(audio_target):
+                            self.log_emitted.emit(
+                                f"[HAPUS LIRIK OK] Lirik tertanam dihapus dari {os.path.basename(audio_target)}"
+                            )
+                            sukses += 1
+                        else:
+                            self.log_emitted.emit(
+                                f"[LEWATI - HAPUS LIRIK] Tidak ada lirik tertanam atau gagal pada {os.path.basename(audio_target)}"
+                            )
+                            dilewati += 1
+                        self.file_finished.emit(row_idx, result_path, current_status)
                         continue
 
                     media_path, out_fmt, out_path, is_overwrite = (

@@ -529,14 +529,70 @@ def format_ass_karaoke_line(
     )
 
 
+_LANG_ALIAS_GROUPS = (
+    {"id", "ind", "indonesian", "in"},
+    {"en", "eng", "english"},
+    {"ja", "jpn", "japanese"},
+    {"ko", "kor", "korean"},
+    {"zh", "zho", "chi", "chinese"},
+)
+
+
+def _lang_aliases(code: str) -> set[str]:
+    norm = (code or "").strip().lower()
+    if not norm or norm in ("auto", "und"):
+        return set()
+    for group in _LANG_ALIAS_GROUPS:
+        if norm in group:
+            return set(group)
+    return {norm}
+
+
+def _lang_matches(lang_a: str, lang_b: str) -> bool:
+    aliases_a = _lang_aliases(lang_a)
+    aliases_b = _lang_aliases(lang_b)
+    return bool(aliases_a and aliases_b and (aliases_a & aliases_b))
+
+
+def select_best_subtitle_track(
+    tracks: List[Dict[str, str]],
+    source_lang: str = "auto",
+    target_lang: str = "id",
+) -> int:
+    """
+    Memilih indeks trek subtitle teks terbaik:
+    1. Cocok source_lang (jika bukan auto)
+    2. Cocok target_lang (mis. anime sudah punya softsub Indo)
+    3. Bahasa umum sumber (eng/en/jpn/ja)
+    4. Trek teks pertama (indeks 0)
+    """
+    if not tracks:
+        return 0
+    src_aliases = _lang_aliases(source_lang)
+    tgt_aliases = _lang_aliases(target_lang)
+    if src_aliases:
+        for idx, track in enumerate(tracks):
+            if str(track.get("lang", "") or "").strip().lower() in src_aliases:
+                return idx
+    if tgt_aliases:
+        for idx, track in enumerate(tracks):
+            if str(track.get("lang", "") or "").strip().lower() in tgt_aliases:
+                return idx
+    for idx, track in enumerate(tracks):
+        if str(track.get("lang", "") or "").strip().lower() in ("eng", "en", "jpn", "ja"):
+            return idx
+    return 0
+
+
 def extract_subtitle_track(
     video_path: str,
     sub_stream_index: int = 0,
     output_path: Optional[str] = None,
     codec: str = "subrip",
+    stream_index: Optional[str] = None,
 ) -> Optional[str]:
     """
-    Mengekstrak trek subtitle internal (softsub .srt/.ass) dari video via ffmpeg
+    Mengekstrak trek subtitle internal (softsub .srt/.ass/mov_text) dari video via ffmpeg
     tanpa memerlukan transkripsi GPU.
     """
     ffmpeg_path = shutil.which("ffmpeg")
@@ -549,6 +605,7 @@ def extract_subtitle_track(
         output_path = f"{base}{ext}"
 
     tmp_path = f"{output_path}.extract.tmp{ext}"
+    map_spec = f"0:{stream_index}" if (stream_index is not None and str(stream_index).isdigit()) else f"0:s:{sub_stream_index}"
     cmd = [
         ffmpeg_path,
         "-y",
@@ -557,7 +614,7 @@ def extract_subtitle_track(
         "-i",
         video_path,
         "-map",
-        f"0:s:{sub_stream_index}",
+        map_spec,
         tmp_path,
     ]
     try:
@@ -585,6 +642,8 @@ def extract_subtitle_track(
 def extract_softsub_only(
     video_path: str,
     log_callback: Optional[Callable[[str], None]] = None,
+    source_lang: str = "auto",
+    target_lang: str = "id",
 ) -> Optional[str]:
     """Ekstraksi trek softsub terbaik untuk dipanggil langsung oleh batch worker."""
     tracks = probe_subtitle_tracks(video_path)
@@ -595,11 +654,7 @@ def extract_softsub_only(
             )
         return None
 
-    chosen_idx = 0
-    for idx, track in enumerate(tracks):
-        if track["lang"].lower() in ("eng", "en", "jpn", "ja"):
-            chosen_idx = idx
-            break
+    chosen_idx = select_best_subtitle_track(tracks, source_lang=source_lang, target_lang=target_lang)
     chosen = tracks[chosen_idx]
     if log_callback:
         log_callback(
@@ -611,6 +666,7 @@ def extract_softsub_only(
         video_path,
         sub_stream_index=chosen_idx,
         codec=chosen["codec"],
+        stream_index=chosen.get("stream_index"),
     )
     if output and log_callback:
         log_callback(f"[SOFTSUB OK] Tersimpan: {os.path.basename(output)}")
@@ -619,6 +675,97 @@ def extract_softsub_only(
             f"[GAGAL EKSTRAK SOFTSUB] {os.path.basename(video_path)}"
         )
     return output
+
+
+def _find_existing_external_sub(video_path: str) -> Optional[str]:
+    stem, _ = os.path.splitext(video_path)
+    for ext in SUBTITLE_EXTENSIONS:
+        cand = f"{stem}{ext}"
+        if os.path.isfile(cand) and os.path.getsize(cand) > 0:
+            return cand
+    return None
+
+
+def strip_embedded_subtitles(
+    video_path: str,
+    required_external_sub: Optional[str] = None,
+    log_callback: Optional[Callable[[str], None]] = None,
+) -> bool:
+    """
+    Menghapus seluruh trek subtitle internal dari file video (.mp4/.mkv/.webm/dll)
+    secara lossless (-c copy -sn) dengan syarat file subtitle eksternal sudah ada.
+    """
+    nama = os.path.basename(video_path)
+    ffmpeg_path = shutil.which("ffmpeg")
+    if not ffmpeg_path or not os.path.isfile(video_path):
+        if log_callback:
+            log_callback(f"[GAGAL HAPUS SOFTSUB] ffmpeg tidak tersedia atau file tidak ada: {nama}")
+        return False
+
+    ext_sub = required_external_sub or _find_existing_external_sub(video_path)
+    if not ext_sub or not os.path.isfile(ext_sub) or os.path.getsize(ext_sub) <= 0:
+        if log_callback:
+            log_callback(f"[LEWATI - HAPUS SOFTSUB] Subtitle eksternal belum ada/kosong untuk {nama}")
+        return False
+
+    tracks = probe_subtitle_tracks(video_path)
+    if not tracks:
+        if log_callback:
+            log_callback(f"[LEWATI - TANPA SOFTSUB] {nama}")
+        return False
+
+    file_size = os.path.getsize(video_path)
+    folder = os.path.dirname(os.path.abspath(video_path))
+    free_bytes = shutil.disk_usage(folder).free
+    if free_bytes < file_size + (10 * 1024 * 1024):
+        if log_callback:
+            log_callback(f"[GAGAL HAPUS SOFTSUB] Ruang disk tidak cukup untuk remux {nama}")
+        return False
+
+    stem, vext = os.path.splitext(video_path)
+    tmp_path = f"{stem}.strip.tmp{vext}"
+    cmd = [
+        ffmpeg_path,
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        video_path,
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        "-sn",
+        tmp_path,
+    ]
+    if log_callback:
+        log_callback(f"[HAPUS SOFTSUB] Remux tanpa subtitle internal: {nama}...")
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=600,
+            env=clean_external_process_env(),
+        )
+        if proc.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0:
+            os.replace(tmp_path, video_path)
+            if log_callback:
+                log_callback(f"[HAPUS SOFTSUB OK] Subtitle internal dihapus dari {nama}")
+            return True
+        if log_callback:
+            err = (proc.stderr or "").strip() or f"exit={proc.returncode}"
+            log_callback(f"[GAGAL HAPUS SOFTSUB] {nama}: {err}")
+    except Exception as exc:
+        if log_callback:
+            log_callback(f"[GAGAL HAPUS SOFTSUB] {nama}: {exc}")
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    return False
 
 
 def inspect_movie_item(
@@ -813,18 +960,21 @@ class SRTEngine:
         if self.log_callback:
             self.log_callback(msg)
 
-    def extract_softsub_only(self, video_path: str) -> Optional[str]:
+    def extract_softsub_only(
+        self,
+        video_path: str,
+        source_lang: str = "auto",
+        target_lang: str = "id",
+    ) -> Optional[str]:
         """Mengekstrak trek subtitle internal (softsub) terbaik ke file eksternal tanpa menerjemahkan."""
+        self.last_extracted_sub_lang = "und"
         tracks = probe_subtitle_tracks(video_path)
         if not tracks:
             self._log(f"[LEWATI - TANPA SOFTSUB] {os.path.basename(video_path)}")
             return None
-        chosen_idx = 0
-        for idx, tr in enumerate(tracks):
-            if tr["lang"].lower() in ("eng", "en", "jpn", "ja"):
-                chosen_idx = idx
-                break
+        chosen_idx = select_best_subtitle_track(tracks, source_lang=source_lang, target_lang=target_lang)
         chosen = tracks[chosen_idx]
+        self.last_extracted_sub_lang = str(chosen.get("lang", "und") or "und")
         self._log(
             f"[SOFTSUB] Mengekstrak trek #{chosen_idx} ({chosen['lang']} / {chosen['codec']}) dari {os.path.basename(video_path)}..."
         )
@@ -832,12 +982,25 @@ class SRTEngine:
             video_path,
             sub_stream_index=chosen_idx,
             codec=chosen["codec"],
+            stream_index=chosen.get("stream_index"),
         )
         if out:
             self._log(f"[SOFTSUB OK] Tersimpan: {os.path.basename(out)}")
         else:
             self._log(f"[GAGAL EKSTRAK SOFTSUB] {os.path.basename(video_path)}")
         return out
+
+    def strip_embedded_subtitles(
+        self,
+        video_path: str,
+        required_external_sub: Optional[str] = None,
+    ) -> bool:
+        """Menghapus trek subtitle internal dari file video via ffmpeg (-c copy -sn)."""
+        return strip_embedded_subtitles(
+            video_path=video_path,
+            required_external_sub=required_external_sub,
+            log_callback=self._log,
+        )
 
     def process_item(
         self,
@@ -864,11 +1027,21 @@ class SRTEngine:
             if not shutil.which("ffprobe") or not shutil.which("ffmpeg"):
                 self._log("[PERINGATAN] Paket sistem 'ffmpeg/ffprobe' belum terpasang untuk ekstraksi.")
                 return False
-            extracted = self.extract_softsub_only(item_path)
+            extracted = self.extract_softsub_only(
+                item_path,
+                source_lang=source_lang,
+                target_lang=target_lang,
+            )
             if not extracted:
                 return False
             target_sub_path = extracted
             ext = os.path.splitext(extracted)[1].lower()
+            if _lang_matches(getattr(self, "last_extracted_sub_lang", ""), target_lang):
+                self._log(
+                    f"[LEWATI - BAHASA SAMA] {os.path.basename(target_sub_path)} "
+                    f"sudah berbahasa '{target_lang}', terjemahan dilewati."
+                )
+                return True
 
         if target_only and ext in (".srt", ".ass"):
             stats = translate_subtitle_target_only(
